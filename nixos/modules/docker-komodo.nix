@@ -28,7 +28,7 @@ let
           - path: /run/cloudtop-secrets/komodo.env
             required: true
         environment:
-          - KOMODO_DATABASE_URI=mongodb://komodo:''${KOMODO_DB_PASSWORD:?KOMODO_DB_PASSWORD must be provided via OCI Vault secret komodo-env}@ferretdb:27017/komodo?authMechanism=PLAIN
+          - KOMODO_DATABASE_URI=mongodb://komodo:''${KOMODO_DB_PASSWORD:?KOMODO_DB_PASSWORD must be provided via OCI Vault secret komodo-env}@ferretdb:27017/komodo
           - KOMODO_DATABASE_DB_NAME=komodo
           - KOMODO_PASSKEY=''${KOMODO_PASSKEY:?KOMODO_PASSKEY must be provided via OCI Vault secret komodo-env}
           - KOMODO_HOST=http://127.0.0.1:9120
