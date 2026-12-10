@@ -113,10 +113,10 @@ export const InfraEnvSchema = z
     CLOUDTOP_ENABLE_MOSH: boolFromEnv(true),
     CLOUDTOP_EXPOSE_WEB: boolFromEnv(false),
 
-    // Always Free Ampere A1 sizing (strict guardrails: <= 4 OCPU, <= 24 GB RAM, <= 200 GB total storage)
+    // Always Free Ampere A1 sizing (defaults: 2 OCPU / 12 GB RAM; guardrails: <= 4 OCPU, <= 24 GB RAM, <= 200 GB total storage)
     CLOUDTOP_AD_INDEX: intFromEnv(0, 0, 2),
-    CLOUDTOP_OCPUS: intFromEnv(4, 1, 4),
-    CLOUDTOP_MEMORY_GB: intFromEnv(24, 1, 24),
+    CLOUDTOP_OCPUS: intFromEnv(2, 1, 4),
+    CLOUDTOP_MEMORY_GB: intFromEnv(12, 1, 24),
     CLOUDTOP_BOOT_VOLUME_GB: intFromEnv(80, 50, 150),
     CLOUDTOP_DATA_VOLUME_GB: intFromEnv(120, 50, 150),
 

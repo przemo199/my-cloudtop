@@ -8,7 +8,7 @@ Declarative **Oracle Cloud Infrastructure (OCI)** Always Free **NixOS ARM64 (`aa
 
 | Layer | Choice | Notes |
 | :--- | :--- | :--- |
-| **Compute & IP** | `VM.Standard.A1.Flex` (4 OCPU / 24 GB RAM) + **Free Reserved Public IP** | Always Free Ampere ARM64 (upgrade to PAYG later if Free Tier capacity is full; stays $0/mo within Always Free limits) |
+| **Compute & IP** | `VM.Standard.A1.Flex` (default 2 OCPU / 12 GB RAM, up to 4 / 24) + **Free Reserved Public IP** | Always Free Ampere ARM64 (upgrade to PAYG later if Free Tier capacity is full; stays $0/mo within Always Free limits) |
 | **Storage (200 GB Free)** | 80 GB boot volume + **120 GB protected `/data` volume** | Repos, Docker layers, Komodo data, `~/.t3`, and `~/.gemini` live on `/data` so OS rebuilds never lose state |
 | **OS & Toolchains** | **NixOS 26.11 (`aarch64-linux`)** + `nixpkgs-unstable` toolchains | Custom UEFI `.qcow2` built on GitHub Actions (`ubuntu-24.04-arm`), imported via Pulumi `oci.core.Image`; includes newest **Java, Kotlin (+ JetBrains `kotlin-toolchain`), Rust, Bun, Node 24, Python (+ `uv`), `t3`, and `agy`** |
 | **IaC & State** | **Pulumi (`runtime: bun`, TypeScript)** | Self-managed state in Always Free OCI Object Storage (zero Pulumi Cloud account); `protect: true` on VM, `/data` volume, Vault, and Reserved IP |
@@ -88,7 +88,7 @@ Then run the chained all-in-one workflow in GitHub:
 This single workflow runs three chained jobs automatically:
 1. **Phase 1:** Provisions VCN, NSG, Standard Default Vault (`SOFTWARE` key, $0/mo), Instance Principal IAM, `my-cloudtop-assets` bucket, and protected 120 GB `/data` Block Volume.
 2. **Phase 1.5 (`ubuntu-24.04-arm`):** Builds the NixOS ARM64 UEFI `.qcow2` image and uploads it to `my-cloudtop-assets/images/nixos-cloudtop-aarch64.qcow2`.
-3. **Phase 2:** Imports the NixOS custom image, launches your **4 OCPU / 24 GB RAM / 80 GB boot** Ampere VM + 120 GB `/data` volume, attaches a **free static Reserved Public IP**, and prints your `publicIp`, `vaultId`, and `masterKeyId` in the workflow summary.
+3. **Phase 2:** Imports the NixOS custom image, launches your **2 OCPU / 12 GB RAM / 80 GB boot** Ampere VM + 120 GB `/data` volume, attaches a **free static Reserved Public IP**, and prints your `publicIp`, `vaultId`, and `masterKeyId` in the workflow summary (on private repos).
 
 > **Free Tier capacity tip:** If Phase 2 hits *Out of host capacity*, re-run `Bootstrap & Deploy Cloudtop (All-in-One)` with `skip_image_build = true` and `ad_index = 1` (or `2`), or upgrade your OCI account to **Pay-As-You-Go** (Always Free resources stay **$0/mo** with priority A1 capacity and no 7-day idle reclamation).
 

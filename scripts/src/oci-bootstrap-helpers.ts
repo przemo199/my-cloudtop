@@ -348,8 +348,8 @@ export function ensureAgeKeyAndSopsConfig(): {
  */
 export async function findRecommendedA1AdIndex(
   env: Record<string, string | undefined>,
-  ocpus = 4,
-  memoryInGBs = 24,
+  ocpus = 2,
+  memoryInGBs = 12,
 ): Promise<{ adIndex: number; adName?: string; available: boolean }> {
   const ctx = await createOciRuntimeContext(env);
   const compartmentId = resolveCompartmentId(ctx, env.OCI_COMPARTMENT_OCID);

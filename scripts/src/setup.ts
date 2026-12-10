@@ -260,8 +260,8 @@ async function main() {
     );
 
     // Auto-probe Ampere A1.Flex capacity across ADs so Phase 1/2 pick an AD with real capacity
-    console.log("\nChecking VM.Standard.A1.Flex (4 OCPU / 24 GB) capacity across Availability Domains...");
-    const cap = await findRecommendedA1AdIndex(baseOciEnv);
+    console.log("\nChecking VM.Standard.A1.Flex (2 OCPU / 12 GB) capacity across Availability Domains...");
+    const cap = await findRecommendedA1AdIndex(baseOciEnv, 2, 12);
     if (cap.available) {
       console.log(`[OK] Available A1.Flex capacity found in AD index ${cap.adIndex} (${cap.adName}).`);
     } else {
@@ -297,6 +297,8 @@ async function main() {
       CLOUDTOP_SSH_ALLOWED_CIDR: sshAllowedCidr,
       CLOUDTOP_EXPOSE_WEB: "false",
       CLOUDTOP_AD_INDEX: String(cap.adIndex),
+      CLOUDTOP_OCPUS: "2",
+      CLOUDTOP_MEMORY_GB: "12",
       CLOUDTOP_NIXOS_IMAGE_OBJECT: "images/nixos-cloudtop-aarch64.qcow2",
       CLOUDTOP_ENABLE_INSTANCE: "false",
       CLOUDTOP_PROTECT_CRITICAL: "true",

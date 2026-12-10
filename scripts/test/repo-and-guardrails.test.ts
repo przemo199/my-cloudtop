@@ -49,10 +49,10 @@ const BASE_ENV: Record<string, string> = {
 };
 
 describe("infra config guardrails", () => {
-  test("accepts Always Free A1.Flex defaults (4 OCPU, 24 GB RAM, 80+120 GB)", () => {
+  test("accepts Always Free A1.Flex defaults (2 OCPU, 12 GB RAM, 80+120 GB)", () => {
     const cfg = loadInfraConfig(BASE_ENV);
-    expect(cfg.ocpus).toBe(4);
-    expect(cfg.memoryGb).toBe(24);
+    expect(cfg.ocpus).toBe(2);
+    expect(cfg.memoryGb).toBe(12);
     expect(cfg.bootVolumeGb).toBe(80);
     expect(cfg.dataVolumeGb).toBe(120);
     expect(cfg.enableInstance).toBe(false);
