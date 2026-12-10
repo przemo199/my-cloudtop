@@ -4,10 +4,10 @@ description: Installs Bun, Pulumi, workspace deps, and decrypts config/oci.enc.e
 inputs:
   sops_version:
     description: SOPS binary release tag to install on Linux x64 runners
-    default: "v3.9.4"
+    default: "v3.13.3"
   sops_sha256:
     description: Expected SHA256 checksum for sops-<sops_version>.linux.amd64
-    default: "5488e32bc471de7982ad895dd054bbab3ab91c417a118426134551e9626e4e85"
+    default: "e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b"
 
 runs:
   using: composite
@@ -16,7 +16,7 @@ runs:
       with:
         bun-version: latest
 
-    - uses: pulumi/actions@8582a9e8cc630786854029b4e09281acd6794b58 # v6.6.1
+    - uses: pulumi/actions@0ce33695f880624d4f27bd6db25e680c7df4d551 # v7.2.0
       with:
         pulumi-version: latest
 

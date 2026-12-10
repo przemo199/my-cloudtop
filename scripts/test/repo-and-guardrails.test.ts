@@ -512,7 +512,7 @@ describe("security hardening & supply-chain guardrails", () => {
   test("enforces SHA-pinned GitHub Actions, fork-PR isolation, production environment, and zero unsafe interpolations", () => {
     const setupAction = readRepoFile(".github/actions/setup-pulumi-sops/action.yml");
     expect(setupAction).toContain("sha256sum -c -");
-    expect(setupAction).toContain("5488e32bc471de7982ad895dd054bbab3ab91c417a118426134551e9626e4e85");
+    expect(setupAction).toContain("e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b");
 
     const bootstrapWf = readRepoFile(".github/workflows/bootstrap-deploy.yml");
     expect(bootstrapWf).toContain("github.event.repository.private");
