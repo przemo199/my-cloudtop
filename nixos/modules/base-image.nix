@@ -1,14 +1,68 @@
-{ config, pkgs, ... }:
+{ config, lib, pkgs, modulesPath, ... }:
 
+let
+  efiArch = pkgs.stdenv.hostPlatform.efiArch; # "aa64" on aarch64-linux
+  closureInfo = pkgs.closureInfo {
+    rootPaths = [ config.system.build.toplevel ];
+  };
+in
 {
   imports = [
+    "${toString modulesPath}/image/repart.nix"
     ./vault-and-sync.nix
   ];
 
-  # Minimal bootstrap configuration baked into the initial OCI .qcow2 custom image.
-  # Keeps the uploaded image small (~1 GB); on first boot, cloudtop-vault-sync +
-  # cloudtop-nixos-sync read OCI Instance Metadata and switch into nixosConfigurations.cloudtop.
-  virtualisation.diskSize = 4096; # 4 GB sparse qcow2 (auto-grows to 80 GB boot volume on OCI)
+  # Pure-userspace UEFI ARM64 GPT disk image built with systemd-repart (zero KVM needed on CI).
+  # On first boot, grows / to fill the 80 GB OCI boot volume, registers the Nix store DB,
+  # reads OCI Instance Metadata, and switches into nixosConfigurations.cloudtop.
+  image.repart = {
+    name = "nixos-cloudtop-aarch64";
+    compression.enable = false;
+    partitions = {
+      "10-esp" = {
+        contents = {
+          "/EFI/BOOT/BOOT${lib.toUpper efiArch}.EFI".source =
+            "${config.systemd.package}/lib/systemd/boot/efi/systemd-boot${efiArch}.efi";
+          "/loader/loader.conf".source = pkgs.writeText "loader.conf" ''
+            default nixos-bootstrap.conf
+            timeout 1
+          '';
+          "/loader/entries/nixos-bootstrap.conf".source = pkgs.writeText "nixos-bootstrap.conf" ''
+            title NixOS Cloudtop Bootstrap
+            linux /EFI/nixos/bootstrap-kernel
+            initrd /EFI/nixos/bootstrap-initrd
+            options init=${config.system.build.toplevel}/init ${toString config.boot.kernelParams}
+          '';
+          "/EFI/nixos/bootstrap-kernel".source =
+            "${config.boot.kernelPackages.kernel}/${config.system.boot.loader.kernelFile}";
+          "/EFI/nixos/bootstrap-initrd".source =
+            "${config.system.build.initialRamdisk}/${config.system.boot.loader.initrdFile}";
+        };
+        repartConfig = {
+          Type = "esp";
+          Format = "vfat";
+          Label = "ESP";
+          SizeMinBytes = "512M";
+        };
+      };
+
+      "20-root" = {
+        storePaths = [ config.system.build.toplevel ];
+        contents = {
+          "/etc/NIXOS".source = pkgs.writeText "NIXOS" "";
+          "/nix-path-registration".source = "${closureInfo}/registration";
+        };
+        repartConfig = {
+          Type = "root";
+          Format = "ext4";
+          Label = "nixos";
+          Minimize = "guess";
+          PaddingMinBytes = "512M";
+          MakeDirectories = "/boot /dev /etc /home /proc /root /run /sys /tmp /var";
+        };
+      };
+    };
+  };
 
   users.users.cloudtop = {
     isNormalUser = true;

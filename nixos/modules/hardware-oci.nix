@@ -19,19 +19,24 @@
     options = [ "fmask=0077" "dmask=0077" ];
   };
 
-  # OCI ARM64 Ampere A1.Flex boots strictly via UEFI with removable EFI fallback
+  # OCI ARM64 Ampere A1.Flex boots strictly via UEFI (systemd-boot installs fallback /EFI/BOOT/BOOTAA64.EFI)
   boot.growPartition = lib.mkDefault true;
   boot.kernelParams = lib.mkDefault [
     "console=ttyS0,115200"
     "console=ttyAMA0,115200"
   ];
-  boot.loader.grub = {
-    enable = lib.mkDefault true;
-    device = lib.mkDefault "nodev";
-    efiSupport = lib.mkDefault true;
-    efiInstallAsRemovable = lib.mkDefault true;
-  };
+  boot.loader.systemd-boot.enable = lib.mkDefault true;
+  boot.loader.efi.canTouchEfiVariables = lib.mkDefault false;
   boot.loader.timeout = lib.mkDefault 1;
+
+  # Register pre-populated /nix/store paths on first boot of the systemd-repart OCI image
+  # so `nixos-rebuild switch` and `nix store gc` work identically to a normal NixOS install.
+  boot.postBootCommands = ''
+    if [ -f /nix-path-registration ]; then
+      ${config.nix.package.out}/bin/nix-store --load-db < /nix-path-registration
+      rm -f /nix-path-registration
+    fi
+  '';
 
   # Accept OCI DHCP + SSH public key injection via cloud-init metadata
   networking.hostName = lib.mkDefault "cloudtop";
