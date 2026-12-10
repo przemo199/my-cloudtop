@@ -42,11 +42,17 @@ export function readPulumiStackOutputs(
 
   const backendUrl = buildOciS3BackendUrl(env);
   const stack = env.PULUMI_STACK?.trim() || "prod";
+  const pulumiEnv: Record<string, string | undefined> = {
+    ...env,
+    AWS_REGION: env.AWS_REGION?.trim() || env.OCI_REGION?.trim(),
+    AWS_REQUEST_CHECKSUM_CALCULATION: env.AWS_REQUEST_CHECKSUM_CALCULATION || "when_required",
+    AWS_RESPONSE_CHECKSUM_VALIDATION: env.AWS_RESPONSE_CHECKSUM_VALIDATION || "when_required",
+  };
 
   if (
     Bun.spawnSync(["pulumi", "login", backendUrl], {
       cwd: INFRA_DIR,
-      env,
+      env: pulumiEnv,
       stdout: "pipe",
       stderr: "pipe",
     }).exitCode !== 0
@@ -57,7 +63,7 @@ export function readPulumiStackOutputs(
   if (
     Bun.spawnSync(["pulumi", "stack", "select", stack], {
       cwd: INFRA_DIR,
-      env,
+      env: pulumiEnv,
       stdout: "pipe",
       stderr: "pipe",
     }).exitCode !== 0
@@ -67,7 +73,7 @@ export function readPulumiStackOutputs(
 
   const out = Bun.spawnSync(["pulumi", "stack", "output", "--json", "--show-secrets"], {
     cwd: INFRA_DIR,
-    env,
+    env: pulumiEnv,
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -140,6 +146,11 @@ async function main() {
 
   const stack = env.PULUMI_STACK?.trim() || "prod";
   const backendUrl = buildOciS3BackendUrl(env);
+
+  // Required for OCI Object Storage S3 Compatibility API with modern AWS SDK v2 (used by Pulumi)
+  env.AWS_REGION = env.AWS_REGION?.trim() || env.OCI_REGION?.trim();
+  env.AWS_REQUEST_CHECKSUM_CALCULATION = env.AWS_REQUEST_CHECKSUM_CALCULATION || "when_required";
+  env.AWS_RESPONSE_CHECKSUM_VALIDATION = env.AWS_RESPONSE_CHECKSUM_VALIDATION || "when_required";
 
   log(
     process.env.GITHUB_ACTIONS
