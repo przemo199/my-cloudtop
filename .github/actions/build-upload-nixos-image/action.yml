@@ -49,6 +49,8 @@ runs:
     - name: Build minimal NixOS ARM64 UEFI qcow2 image
       shell: bash
       run: |
+        # Ubuntu 24.04 AppArmor blocks unprivileged userns needed by systemd-repart inside Nix sandbox
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
         nix build ./nixos#packages.aarch64-linux.oci-image -o result-oci-image
         ls -lh result-oci-image/
 
