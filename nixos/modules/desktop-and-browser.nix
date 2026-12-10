@@ -1,4 +1,4 @@
-{ config, pkgs, ... }:
+{ config, lib, pkgs, ... }:
 
 let
   xfce4Session = pkgs.xfce4-session or pkgs.xfce.xfce4-session;
@@ -24,6 +24,11 @@ in
       sed -i -E 's/^port=.*3389$/port=tcp:\/\/127.0.0.1:3389/' $out/xrdp.ini || true
     '';
   };
+
+  # NixOS services.xrdp passes `--port 3389` which overrides xrdp.ini's localhost bind;
+  # omit `--port` so xrdp strictly honors `port=tcp://127.0.0.1:3389` from xrdp.ini.
+  systemd.services.xrdp.serviceConfig.ExecStart = lib.mkForce
+    "${config.services.xrdp.package}/bin/xrdp --nodaemon --config ${config.services.xrdp.confDir}/xrdp.ini";
 
   # Register fonts via fonts.packages so fontconfig & Chromium/XFCE pick them up properly
   fonts = {

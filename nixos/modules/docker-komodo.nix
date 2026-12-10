@@ -11,7 +11,6 @@ let
         environment:
           - POSTGRES_USER=komodo
           - POSTGRES_PASSWORD=''${KOMODO_DB_PASSWORD:?KOMODO_DB_PASSWORD must be provided via OCI Vault secret komodo-env}
-          - POSTGRES_DB=komodo
 
       komodo-core:
         image: ghcr.io/moghtech/komodo-core:latest
