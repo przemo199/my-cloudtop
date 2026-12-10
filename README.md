@@ -90,7 +90,7 @@ This single workflow runs three chained jobs automatically:
 2. **Phase 1.5 (`ubuntu-24.04-arm`):** Builds the NixOS ARM64 UEFI `.qcow2` image and uploads it to `my-cloudtop-assets/images/nixos-cloudtop-aarch64.qcow2`.
 3. **Phase 2:** Imports the NixOS custom image, launches your **2 OCPU / 12 GB RAM / 80 GB boot** Ampere VM + 120 GB `/data` volume, attaches a **free static Reserved Public IP**, and prints your `publicIp`, `vaultId`, and `masterKeyId` in the workflow summary (on private repos).
 
-> **Free Tier capacity tip:** If Phase 2 hits *Out of host capacity*, re-run `Bootstrap & Deploy Cloudtop (All-in-One)` with `skip_image_build = true` and `ad_index = 1` (or `2`), or upgrade your OCI account to **Pay-As-You-Go** (Always Free resources stay **$0/mo** with priority A1 capacity and no 7-day idle reclamation).
+> **Free Tier capacity tip:** If Phase 2 hits *Out of host capacity*, the included **`Auto-Retry Cloudtop VM Launch (A1.Flex Capacity)`** workflow (`.github/workflows/retry-launch-vm.yml`) automatically checks capacity across all Availability Domains every 15 minutes and launches the VM the moment a slot opens (no-oping once live). Alternatively, upgrading your OCI account to **Pay-As-You-Go** keeps Always Free resources at **$0/mo** with priority A1 capacity and no 7-day idle reclamation.
 
 ---
 

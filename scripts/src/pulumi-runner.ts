@@ -105,8 +105,21 @@ async function main() {
   const action = process.argv[2];
   const extraArgs = process.argv.slice(3);
 
-  if (!action || !["login", "preview", "up", "refresh", "outputs", "destroy"].includes(action)) {
-    console.error("Usage: bun run scripts/src/pulumi-runner.ts <login|preview|up|refresh|outputs|destroy> [extra pulumi args]");
+  if (
+    !action ||
+    ![
+      "login",
+      "preview",
+      "up",
+      "refresh",
+      "outputs",
+      "destroy",
+      "unprotect-data-volume",
+    ].includes(action)
+  ) {
+    console.error(
+      "Usage: bun run scripts/src/pulumi-runner.ts <login|preview|up|refresh|outputs|destroy|unprotect-data-volume> [extra pulumi args]",
+    );
     process.exit(1);
   }
 
@@ -168,6 +181,33 @@ async function main() {
 
   if (action === "outputs") {
     process.exit(runPulumi(["stack", "output", ...extraArgs], env));
+  }
+
+  // Safely unprotects ONLY the empty pre-VM /data block volume so capacity-retry can
+  // relocate it to another Availability Domain before the VM is ever launched.
+  if (action === "unprotect-data-volume") {
+    const exp = Bun.spawnSync(["pulumi", "stack", "export"], {
+      cwd: INFRA_DIR,
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (exp.exitCode !== 0) {
+      console.error("Failed to export Pulumi stack state for data-volume unprotect.");
+      process.exit(exp.exitCode);
+    }
+    const state = JSON.parse(exp.stdout.toString("utf8")) as {
+      deployment?: { resources?: Array<{ urn?: string; type?: string; protect?: boolean }> };
+    };
+    const vol = state.deployment?.resources?.find(
+      (r) => r.type === "oci:core/volume:Volume" && r.urn?.endsWith("::cloudtop-data-volume"),
+    );
+    if (!vol?.urn || !vol.protect) {
+      log("Data volume does not require unprotecting.");
+      process.exit(0);
+    }
+    log("Unprotecting empty cloudtop-data-volume so it can relocate to the available AD...");
+    process.exit(runPulumi(["state", "unprotect", vol.urn, "--yes"], env));
   }
 
   process.exit(runPulumi([action, ...extraArgs], env));

@@ -14,6 +14,7 @@ import {
   isOciNotFoundError,
   resolveStateBucketTarget,
 } from "../src/bootstrap-state-bucket.ts";
+import { selectAvailableAdIndex } from "../src/check-a1-ready.ts";
 import { shouldMaskEnvKey, shouldMaskEnvValue } from "../src/ci-export-sops.ts";
 import {
   formatDotEnv,
@@ -440,6 +441,7 @@ describe("allowlist-first .gitignore safety", () => {
       "scripts/src/ssh-config.ts",
       ".github/workflows/infra.yml",
       ".github/workflows/bootstrap-deploy.yml",
+      ".github/workflows/retry-launch-vm.yml",
       ".github/actions/setup-pulumi-sops/action.yml",
       ".github/actions/build-upload-nixos-image/action.yml",
     ];
@@ -525,6 +527,7 @@ describe("security hardening & supply-chain guardrails", () => {
       ".github/workflows/infra.yml",
       ".github/workflows/build-nixos-image.yml",
       ".github/workflows/bootstrap-deploy.yml",
+      ".github/workflows/retry-launch-vm.yml",
       ".github/actions/setup-pulumi-sops/action.yml",
       ".github/actions/build-upload-nixos-image/action.yml",
     ];
@@ -586,5 +589,36 @@ describe("security hardening & supply-chain guardrails", () => {
     expect(
       scanFileForPublicRepoLeaks(".env.example", readRepoFile(".env.example")),
     ).toEqual([]);
+  });
+
+  test("capacity retry AD selector prefers current AD and falls back cleanly", () => {
+    expect(
+      selectAvailableAdIndex(
+        [
+          { adIndex: 0, available: true },
+          { adIndex: 1, available: true },
+        ],
+        0,
+      ),
+    ).toBe(0);
+    expect(
+      selectAvailableAdIndex(
+        [
+          { adIndex: 0, available: false },
+          { adIndex: 1, available: true },
+          { adIndex: 2, available: true },
+        ],
+        0,
+      ),
+    ).toBe(1);
+    expect(
+      selectAvailableAdIndex(
+        [
+          { adIndex: 0, available: false },
+          { adIndex: 1, available: false },
+        ],
+        0,
+      ),
+    ).toBeNull();
   });
 });

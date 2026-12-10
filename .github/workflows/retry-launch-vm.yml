@@ -1,0 +1,116 @@
+name: Auto-Retry Cloudtop VM Launch (A1.Flex Capacity)
+
+on:
+  schedule:
+    # Probe Ampere A1.Flex capacity across Availability Domains every 15 minutes.
+    # No-ops in ~5s once the VM is running; disable this workflow in GitHub UI after launch.
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_launch:
+        description: "Force a Pulumi Phase 2 launch attempt even if capacity report says unavailable"
+        type: boolean
+        default: false
+      ad_index:
+        description: "Optional Availability Domain index override (0, 1, or 2)"
+        type: string
+        default: ""
+
+concurrency:
+  group: pulumi-oci-infra
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  retry-launch:
+    name: Probe A1.Flex Capacity & Launch VM When Available
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    env:
+      SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
+      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+      OCI_PRIVATE_KEY_PASS_PHRASE: ${{ secrets.OCI_PRIVATE_KEY_PASS_PHRASE }}
+      OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
+      OCI_REGION: ${{ secrets.OCI_REGION }}
+      OCI_NAMESPACE: ${{ secrets.OCI_NAMESPACE }}
+      OCI_STATE_BUCKET: ${{ secrets.OCI_STATE_BUCKET }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_CONFIG_PASSPHRASE }}
+      CLOUDTOP_SSH_PUBLIC_KEY: ${{ secrets.CLOUDTOP_SSH_PUBLIC_KEY }}
+      CLOUDTOP_SSH_ALLOWED_CIDR: ${{ vars.CLOUDTOP_SSH_ALLOWED_CIDR }}
+      CLOUDTOP_ASSETS_BUCKET: ${{ vars.CLOUDTOP_ASSETS_BUCKET }}
+      CLOUDTOP_NIXOS_IMAGE_OBJECT: ${{ vars.CLOUDTOP_NIXOS_IMAGE_OBJECT }}
+      CLOUDTOP_PROTECT_CRITICAL: ${{ vars.CLOUDTOP_PROTECT_CRITICAL }}
+      CLOUDTOP_GITHUB_REPO: ${{ vars.CLOUDTOP_GITHUB_REPO }}
+      CLOUDTOP_GITHUB_BRANCH: ${{ vars.CLOUDTOP_GITHUB_BRANCH }}
+      CLOUDTOP_OCPUS: ${{ vars.CLOUDTOP_OCPUS }}
+      CLOUDTOP_MEMORY_GB: ${{ vars.CLOUDTOP_MEMORY_GB }}
+      PULUMI_STACK: ${{ vars.PULUMI_STACK }}
+      CLOUDTOP_AD_INDEX: ${{ inputs.ad_index || vars.CLOUDTOP_AD_INDEX }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: latest
+
+      - name: Install Bun dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Check if Cloudtop VM exists or A1.Flex capacity is available
+        id: probe
+        run: bun run scripts/src/check-a1-ready.ts
+
+      - name: Note when VM is already deployed
+        if: steps.probe.outputs.already_running == 'true'
+        run: |
+          {
+            echo "## Cloudtop VM Is Already Live!"
+            echo ""
+            echo "This retry workflow is now a no-op. You can disable **Auto-Retry Cloudtop VM Launch** in GitHub Actions, set \`CLOUDTOP_ENABLE_INSTANCE=true\` in the \`production\` environment, and enable **Required Reviewers** on \`production\`."
+            echo ""
+            echo "Run \`bun run ssh:config\` locally to add \`ssh cloudtop\` to your \`~/.ssh/config\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Setup Pulumi & SOPS (only when launching)
+        if: steps.probe.outputs.already_running != 'true' && (steps.probe.outputs.should_launch == 'true' || inputs.force_launch == true)
+        uses: ./.github/actions/setup-pulumi-sops
+
+      - name: Relocate empty /data volume if winning AD differs from current AD
+        if: steps.probe.outputs.already_running != 'true' && steps.probe.outputs.ad_changed == 'true'
+        run: bun run scripts/src/pulumi-runner.ts unprotect-data-volume
+
+      - name: Launch Cloudtop VM & Reserved Public IP (Phase 2)
+        if: steps.probe.outputs.already_running != 'true' && (steps.probe.outputs.should_launch == 'true' || inputs.force_launch == true)
+        env:
+          CLOUDTOP_ENABLE_INSTANCE: "true"
+          CLOUDTOP_AD_INDEX: ${{ steps.probe.outputs.available_ad_index || inputs.ad_index || vars.CLOUDTOP_AD_INDEX }}
+        run: bun run infra:up -- --yes
+
+      - name: Post-launch reminder in Step Summary
+        if: steps.probe.outputs.already_running != 'true' && (steps.probe.outputs.should_launch == 'true' || inputs.force_launch == true)
+        env:
+          WINNING_AD: ${{ steps.probe.outputs.available_ad_index || inputs.ad_index || vars.CLOUDTOP_AD_INDEX }}
+        run: |
+          {
+            echo "## Cloudtop VM Launched in AD[${WINNING_AD}]!"
+            echo ""
+            echo "Reserved Public IP and OCIDs are intentionally omitted on public repositories."
+            echo ""
+            echo "### Next local steps"
+            echo '```powershell'
+            echo "bun run ssh:config"
+            echo "ssh cloudtop"
+            echo '```'
+            echo ""
+            echo "Remember to set \`CLOUDTOP_ENABLE_INSTANCE=true\` and \`CLOUDTOP_AD_INDEX=${WINNING_AD}\` in the \`production\` GitHub Environment, disable this retry workflow, and enable **Required Reviewers** on \`production\`."
+          } >> "$GITHUB_STEP_SUMMARY"
