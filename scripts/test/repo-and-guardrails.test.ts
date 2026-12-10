@@ -57,8 +57,17 @@ describe("infra config guardrails", () => {
     expect(cfg.bootVolumeGb).toBe(80);
     expect(cfg.dataVolumeGb).toBe(120);
     expect(cfg.enableInstance).toBe(false);
+    expect(cfg.keepCustomImage).toBe(true);
     expect(cfg.protectCritical).toBe(true);
     expect(cfg.assetsBucketName).toBe("my-cloudtop-assets");
+
+    const postLaunch = loadInfraConfig({
+      ...BASE_ENV,
+      CLOUDTOP_ENABLE_INSTANCE: "true",
+      CLOUDTOP_KEEP_CUSTOM_IMAGE: "false",
+    });
+    expect(postLaunch.enableInstance).toBe(true);
+    expect(postLaunch.keepCustomImage).toBe(false);
   });
 
   test("rejects combined block storage over 200 GB Always Free limit", () => {

@@ -123,6 +123,8 @@ export const InfraEnvSchema = z
     // NixOS custom image & two-phase rollout
     CLOUDTOP_NIXOS_IMAGE_OBJECT: z.string().min(1).default("images/nixos-cloudtop-aarch64.qcow2"),
     CLOUDTOP_ENABLE_INSTANCE: boolFromEnv(false),
+    // Set to "false" after the VM has launched to delete the 3 GB custom image from OCI ($0/mo strictly Always Free)
+    CLOUDTOP_KEEP_CUSTOM_IMAGE: boolFromEnv(true),
     CLOUDTOP_PROTECT_CRITICAL: boolFromEnv(true),
   })
   .superRefine((data, ctx) => {
@@ -194,6 +196,7 @@ export type InfraConfig = {
   dataVolumeGb: number;
   nixosImageObject: string;
   enableInstance: boolean;
+  keepCustomImage: boolean;
   protectCritical: boolean;
 };
 
@@ -227,6 +230,7 @@ export function loadInfraConfig(env: Record<string, string | undefined> = proces
     dataVolumeGb: parsed.CLOUDTOP_DATA_VOLUME_GB,
     nixosImageObject: parsed.CLOUDTOP_NIXOS_IMAGE_OBJECT.trim(),
     enableInstance: parsed.CLOUDTOP_ENABLE_INSTANCE,
+    keepCustomImage: parsed.CLOUDTOP_KEEP_CUSTOM_IMAGE,
     protectCritical: parsed.CLOUDTOP_PROTECT_CRITICAL,
   };
 }

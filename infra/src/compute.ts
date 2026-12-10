@@ -61,102 +61,114 @@ export function createCompute(
     };
   }
 
-  // Import the custom NixOS ARM64 UEFI .qcow2 built by .github/workflows/build-nixos-image.yml
-  const nixosImage = new oci.core.Image(
-    "cloudtop-nixos-image",
-    {
-      compartmentId: config.compartmentOcid,
-      displayName: `${config.namePrefix}-nixos-aarch64`,
-      launchMode: "PARAVIRTUALIZED",
-      imageSourceDetails: {
-        sourceType: "objectStorageTuple",
-        namespaceName: config.namespace,
-        bucketName: security.assetsBucket.name,
-        objectName: config.nixosImageObject,
-        sourceImageType: "QCOW2",
-        operatingSystem: "Custom",
-        operatingSystemVersion: "NixOS-aarch64",
+  // Import the custom NixOS ARM64 UEFI .qcow2 built by .github/workflows/build-nixos-image.yml.
+  // Once the VM has launched, set CLOUDTOP_KEEP_CUSTOM_IMAGE=false to delete the custom image
+  // (3 GB billed after Free Trial) without touching the running VM or its 80 GB boot volume.
+  let nixosImage: oci.core.Image | undefined;
+  let ampereShapeCompat: oci.core.ShapeManagement | undefined;
+
+  if (config.keepCustomImage) {
+    nixosImage = new oci.core.Image(
+      "cloudtop-nixos-image",
+      {
+        compartmentId: config.compartmentOcid,
+        displayName: `${config.namePrefix}-nixos-aarch64`,
+        launchMode: "PARAVIRTUALIZED",
+        imageSourceDetails: {
+          sourceType: "objectStorageTuple",
+          namespaceName: config.namespace,
+          bucketName: security.assetsBucket.name,
+          objectName: config.nixosImageObject,
+          sourceImageType: "QCOW2",
+          operatingSystem: "Custom",
+          operatingSystemVersion: "NixOS-aarch64",
+        },
+        freeformTags: tags,
       },
-      freeformTags: tags,
-    },
-    { provider },
-  );
-
-  // Lookup OCI's global image capability schema so we can declare UEFI_64 firmware for ARM64 A1.Flex
-  const globalSchemas = oci.core.getComputeGlobalImageCapabilitySchemasOutput(
-    {},
-    { provider },
-  );
-
-  const globalSchemaId = globalSchemas.apply((s) => {
-    const first = s.computeGlobalImageCapabilitySchemas[0];
-    if (!first) {
-      throw new Error("Unable to locate OCI Compute Global Image Capability Schema");
-    }
-    return first.id;
-  });
-
-  const globalSchemaVersions = globalSchemaId.apply((schemaId) =>
-    oci.core.getComputeGlobalImageCapabilitySchemasVersions(
-      { computeGlobalImageCapabilitySchemaId: schemaId },
       { provider },
-    ),
-  );
+    );
 
-  const latestSchemaVersionName = globalSchemaVersions.apply((v) => {
-    const first = v.computeGlobalImageCapabilitySchemaVersions[0];
-    if (!first) {
-      throw new Error("Unable to locate OCI Compute Global Image Capability Schema version");
-    }
-    return first.name;
-  });
+    // Lookup OCI's global image capability schema so we can declare UEFI_64 firmware for ARM64 A1.Flex
+    const globalSchemas = oci.core.getComputeGlobalImageCapabilitySchemasOutput(
+      {},
+      { provider },
+    );
 
-  // Explicitly mark the custom NixOS image as UEFI_64 + PARAVIRTUALIZED (required for ARM64 A1.Flex)
-  const imageCapabilities = new oci.core.ComputeImageCapabilitySchema(
-    "cloudtop-nixos-image-capabilities",
-    {
-      compartmentId: config.compartmentOcid,
-      computeGlobalImageCapabilitySchemaVersionName: latestSchemaVersionName,
-      imageId: nixosImage.id,
-      displayName: `${config.namePrefix}-nixos-uefi-caps`,
-      schemaData: {
-        "Compute.Firmware": JSON.stringify({
-          descriptorType: "enumstring",
-          source: "IMAGE",
-          defaultValue: "UEFI_64",
-          values: ["UEFI_64"],
-        }),
-        "Compute.LaunchMode": JSON.stringify({
-          descriptorType: "enumstring",
-          source: "IMAGE",
-          defaultValue: "PARAVIRTUALIZED",
-          values: ["PARAVIRTUALIZED"],
-        }),
-        "Storage.ParavirtualizedAttachmentVersion": JSON.stringify({
-          descriptorType: "enumstring",
-          source: "IMAGE",
-          defaultValue: "2",
-          values: ["2"],
-        }),
+    const globalSchemaId = globalSchemas.apply((s) => {
+      const first = s.computeGlobalImageCapabilitySchemas[0];
+      if (!first) {
+        throw new Error("Unable to locate OCI Compute Global Image Capability Schema");
+      }
+      return first.id;
+    });
+
+    const globalSchemaVersions = globalSchemaId.apply((schemaId) =>
+      oci.core.getComputeGlobalImageCapabilitySchemasVersions(
+        { computeGlobalImageCapabilitySchemaId: schemaId },
+        { provider },
+      ),
+    );
+
+    const latestSchemaVersionName = globalSchemaVersions.apply((v) => {
+      const first = v.computeGlobalImageCapabilitySchemaVersions[0];
+      if (!first) {
+        throw new Error("Unable to locate OCI Compute Global Image Capability Schema version");
+      }
+      return first.name;
+    });
+
+    // Explicitly mark the custom NixOS image as UEFI_64 + PARAVIRTUALIZED (required for ARM64 A1.Flex)
+    const imageCapabilities = new oci.core.ComputeImageCapabilitySchema(
+      "cloudtop-nixos-image-capabilities",
+      {
+        compartmentId: config.compartmentOcid,
+        computeGlobalImageCapabilitySchemaVersionName: latestSchemaVersionName,
+        imageId: nixosImage.id,
+        displayName: `${config.namePrefix}-nixos-uefi-caps`,
+        schemaData: {
+          "Compute.Firmware": JSON.stringify({
+            descriptorType: "enumstring",
+            source: "IMAGE",
+            defaultValue: "UEFI_64",
+            values: ["UEFI_64"],
+          }),
+          "Compute.LaunchMode": JSON.stringify({
+            descriptorType: "enumstring",
+            source: "IMAGE",
+            defaultValue: "PARAVIRTUALIZED",
+            values: ["PARAVIRTUALIZED"],
+          }),
+          "Storage.ParavirtualizedAttachmentVersion": JSON.stringify({
+            descriptorType: "enumstring",
+            source: "IMAGE",
+            defaultValue: "2",
+            values: ["2"],
+          }),
+        },
+        freeformTags: tags,
       },
-      freeformTags: tags,
-    },
-    { provider },
-  );
+      { provider },
+    );
 
-  // Register VM.Standard.A1.Flex as a compatible shape for this custom NixOS image
-  const ampereShapeCompat = new oci.core.ShapeManagement(
-    "cloudtop-nixos-shape-a1",
-    {
-      compartmentId: config.compartmentOcid,
-      imageId: nixosImage.id,
-      shapeName: AMPERE_SHAPE,
-    },
-    { provider, dependsOn: [imageCapabilities] },
-  );
+    // Register VM.Standard.A1.Flex as a compatible shape for this custom NixOS image
+    ampereShapeCompat = new oci.core.ShapeManagement(
+      "cloudtop-nixos-shape-a1",
+      {
+        compartmentId: config.compartmentOcid,
+        imageId: nixosImage.id,
+        shapeName: AMPERE_SHAPE,
+      },
+      { provider, dependsOn: [imageCapabilities] },
+    );
+  }
 
   // Non-secret runtime wiring passed via OCI Instance Metadata (http://169.254.169.254/opc/v2/instance/metadata/)
   // Actual secrets (GitHub deploy key, Komodo tokens, restic passphrase) are fetched from OCI Vault via Instance Principal.
+  const instanceDependsOn: pulumi.Resource[] = [security.instancePolicy];
+  if (ampereShapeCompat) {
+    instanceDependsOn.push(ampereShapeCompat);
+  }
+
   const instance = new oci.core.Instance(
     "cloudtop-vm",
     {
@@ -170,7 +182,7 @@ export function createCompute(
       },
       sourceDetails: {
         sourceType: "image",
-        sourceId: nixosImage.id,
+        sourceId: nixosImage ? nixosImage.id : "retained-existing-boot-volume",
         bootVolumeSizeInGbs: String(config.bootVolumeGb),
       },
       createVnicDetails: {
@@ -204,8 +216,8 @@ export function createCompute(
     {
       provider,
       protect: config.protectCritical,
-      dependsOn: [ampereShapeCompat, security.instancePolicy],
-      // Prevent accidental VM replacement when updating non-boot metadata or rolling the bootstrap image
+      dependsOn: instanceDependsOn,
+      // Prevent accidental VM replacement when removing the bootstrap custom image or rolling it
       ignoreChanges: ["sourceDetails.sourceId"],
     },
   );
