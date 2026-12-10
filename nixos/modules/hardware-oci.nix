@@ -86,14 +86,20 @@
       RemainAfterExit = true;
     };
     script = ''
-      DEV="/dev/oracleoci/oraclevdb"
-      # Wait briefly for paravirtualized block device symlink to settle
+      DEV=""
+      # Wait briefly for OCI paravirtualized block volume (/dev/oracleoci/oraclevdb or /dev/sdb)
       for _ in $(seq 1 15); do
-        [ -b "$DEV" ] && break
+        if [ -b /dev/oracleoci/oraclevdb ]; then
+          DEV="/dev/oracleoci/oraclevdb"
+          break
+        elif [ -b /dev/sdb ]; then
+          DEV="/dev/sdb"
+          break
+        fi
         sleep 1
       done
-      if [ ! -b "$DEV" ]; then
-        echo "OCI data block volume $DEV not attached yet; skipping format."
+      if [ -z "$DEV" ]; then
+        echo "OCI data block volume not attached yet; skipping format."
         exit 0
       fi
       if ! blkid "$DEV" >/dev/null 2>&1; then
