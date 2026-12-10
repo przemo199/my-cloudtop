@@ -101,7 +101,8 @@ export function createSecurityAndStorage(
         `Allow dynamic-group ${dynamicGroupName} to manage objects in ${scope} where target.bucket.name='${config.assetsBucketName}'`,
         `Allow dynamic-group ${dynamicGroupName} to read buckets in ${scope}`,
         `Allow dynamic-group ${dynamicGroupName} to read instance-family in ${scope}`,
-        `Allow dynamic-group ${dynamicGroupName} to use compute-capacity-reports in ${scope}`,
+        // OCI IAM only defines the `manage` metaverb for ephemeral CreateComputeCapacityReport queries
+        `Allow dynamic-group ${dynamicGroupName} to manage compute-capacity-reports in ${scope}`,
         `Allow dynamic-group ${dynamicGroupName} to read virtual-network-family in ${scope}`,
         `Allow dynamic-group ${dynamicGroupName} to read volume-family in ${scope}`,
         `Allow dynamic-group ${dynamicGroupName} to inspect limits in tenancy`,

@@ -489,8 +489,7 @@ describe("security hardening & supply-chain guardrails", () => {
     const securityTs = readRepoFile("infra/src/security.ts");
     expect(securityTs).toContain('vaultType: "DEFAULT"');
     expect(securityTs).toContain('protectionMode: "SOFTWARE"');
-    expect(securityTs).toContain("use compute-capacity-reports");
-    expect(securityTs).not.toContain("manage compute-capacity-reports");
+    expect(securityTs).toContain("manage compute-capacity-reports");
 
     const providerTs = readRepoFile("infra/src/provider.ts");
     expect(providerTs).toContain("pulumi.secret(config.privateKey)");
