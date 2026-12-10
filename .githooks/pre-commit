@@ -1,0 +1,9 @@
+#!/usr/bin/env sh
+set -eu
+
+if ! command -v bun >/dev/null 2>&1; then
+  echo "[pre-commit] ERROR: 'bun' is required to run secret hygiene checks before committing." >&2
+  exit 1
+fi
+
+bun run scripts/src/pre-commit.ts

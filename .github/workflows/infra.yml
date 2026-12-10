@@ -1,0 +1,149 @@
+name: OCI Infrastructure (Pulumi)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Action to execute"
+        type: choice
+        default: preview
+        options:
+          - preview
+          - up
+          - refresh
+  pull_request:
+    paths:
+      - "infra/**"
+      - "config/oci.enc.env"
+      - "scripts/src/bootstrap-state-bucket.ts"
+      - "scripts/src/pulumi-runner.ts"
+      - "scripts/src/sops-env.ts"
+      - "scripts/src/ci-export-sops.ts"
+      - ".github/actions/setup-pulumi-sops/**"
+      - ".github/workflows/infra.yml"
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - "config/oci.enc.env"
+      - "scripts/src/bootstrap-state-bucket.ts"
+      - "scripts/src/pulumi-runner.ts"
+      - "scripts/src/sops-env.ts"
+      - "scripts/src/ci-export-sops.ts"
+      - ".github/actions/setup-pulumi-sops/**"
+      - ".github/workflows/infra.yml"
+
+concurrency:
+  group: pulumi-oci-infra
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Same-repo PR previews only: never run Pulumi against untrusted public fork PRs
+  pulumi-preview:
+    name: Pulumi Preview (Same-Repo PR)
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
+      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+      OCI_PRIVATE_KEY_PASS_PHRASE: ${{ secrets.OCI_PRIVATE_KEY_PASS_PHRASE }}
+      OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
+      OCI_REGION: ${{ secrets.OCI_REGION }}
+      OCI_NAMESPACE: ${{ secrets.OCI_NAMESPACE }}
+      OCI_STATE_BUCKET: ${{ secrets.OCI_STATE_BUCKET }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_CONFIG_PASSPHRASE }}
+      CLOUDTOP_SSH_PUBLIC_KEY: ${{ secrets.CLOUDTOP_SSH_PUBLIC_KEY }}
+      PULUMI_STACK: ${{ vars.PULUMI_STACK }}
+      CLOUDTOP_GITHUB_REPO: ${{ vars.CLOUDTOP_GITHUB_REPO }}
+      CLOUDTOP_GITHUB_BRANCH: ${{ vars.CLOUDTOP_GITHUB_BRANCH }}
+      CLOUDTOP_SSH_ALLOWED_CIDR: ${{ vars.CLOUDTOP_SSH_ALLOWED_CIDR }}
+      CLOUDTOP_EXPOSE_WEB: ${{ vars.CLOUDTOP_EXPOSE_WEB }}
+      CLOUDTOP_AD_INDEX: ${{ vars.CLOUDTOP_AD_INDEX }}
+      CLOUDTOP_NIXOS_IMAGE_OBJECT: ${{ vars.CLOUDTOP_NIXOS_IMAGE_OBJECT }}
+      CLOUDTOP_ENABLE_INSTANCE: ${{ vars.CLOUDTOP_ENABLE_INSTANCE }}
+      CLOUDTOP_PROTECT_CRITICAL: ${{ vars.CLOUDTOP_PROTECT_CRITICAL }}
+      CLOUDTOP_ASSETS_BUCKET: ${{ vars.CLOUDTOP_ASSETS_BUCKET }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-pulumi-sops
+
+      - name: Typecheck Pulumi code
+        run: bun run typecheck
+
+      - name: Preview infrastructure changes
+        run: |
+          if [ -z "${OCI_TENANCY_OCID:-}" ] && [ ! -f "config/oci.enc.env" ]; then
+            echo "Skipping PR preview: OCI credentials are scoped strictly to the production environment."
+            exit 0
+          fi
+          bun run infra:preview
+
+  # Production apply / manual dispatch — scoped to the `production` GitHub Environment
+  # so you can require manual approvals and restrict deployments to `main` on a public repo.
+  pulumi-deploy:
+    name: Pulumi Deploy (${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'up' }})
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    env:
+      SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
+      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+      OCI_PRIVATE_KEY_PASS_PHRASE: ${{ secrets.OCI_PRIVATE_KEY_PASS_PHRASE }}
+      OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
+      OCI_REGION: ${{ secrets.OCI_REGION }}
+      OCI_NAMESPACE: ${{ secrets.OCI_NAMESPACE }}
+      OCI_STATE_BUCKET: ${{ secrets.OCI_STATE_BUCKET }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_CONFIG_PASSPHRASE }}
+      CLOUDTOP_SSH_PUBLIC_KEY: ${{ secrets.CLOUDTOP_SSH_PUBLIC_KEY }}
+      PULUMI_STACK: ${{ vars.PULUMI_STACK }}
+      CLOUDTOP_GITHUB_REPO: ${{ vars.CLOUDTOP_GITHUB_REPO }}
+      CLOUDTOP_GITHUB_BRANCH: ${{ vars.CLOUDTOP_GITHUB_BRANCH }}
+      CLOUDTOP_SSH_ALLOWED_CIDR: ${{ vars.CLOUDTOP_SSH_ALLOWED_CIDR }}
+      CLOUDTOP_EXPOSE_WEB: ${{ vars.CLOUDTOP_EXPOSE_WEB }}
+      CLOUDTOP_AD_INDEX: ${{ vars.CLOUDTOP_AD_INDEX }}
+      CLOUDTOP_NIXOS_IMAGE_OBJECT: ${{ vars.CLOUDTOP_NIXOS_IMAGE_OBJECT }}
+      CLOUDTOP_ENABLE_INSTANCE: ${{ vars.CLOUDTOP_ENABLE_INSTANCE }}
+      CLOUDTOP_PROTECT_CRITICAL: ${{ vars.CLOUDTOP_PROTECT_CRITICAL }}
+      CLOUDTOP_ASSETS_BUCKET: ${{ vars.CLOUDTOP_ASSETS_BUCKET }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-pulumi-sops
+
+      - name: Typecheck Pulumi code
+        run: bun run typecheck
+
+      - name: Apply on merge to main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: bun run infra:up -- --yes
+
+      - name: Manual workflow_dispatch run
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DISPATCH_MODE: ${{ inputs.mode }}
+        run: |
+          if [ "${DISPATCH_MODE}" = "up" ]; then
+            bun run infra:up -- --yes
+          elif [ "${DISPATCH_MODE}" = "refresh" ]; then
+            bun run infra:refresh -- --yes
+          else
+            bun run infra:preview
+          fi

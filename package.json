@@ -1,0 +1,35 @@
+{
+  "name": "my-cloudtop",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "infra",
+    "mcp/oci-server",
+    "scripts"
+  ],
+  "scripts": {
+    "setup": "bun run scripts/src/setup.ts",
+    "doctor": "bun run scripts/src/doctor.ts",
+    "hooks:install": "git config core.hooksPath .githooks",
+    "secrets:init": "bun run scripts/src/sops-init.ts init",
+    "secrets:edit": "bun run scripts/src/sops-init.ts edit",
+    "secrets:check": "bun run scripts/src/sops-init.ts check",
+    "secrets:scan": "bun run scripts/src/pre-commit.ts --all",
+    "infra:bootstrap": "bun run scripts/src/bootstrap-state-bucket.ts",
+    "infra:login": "bun run scripts/src/pulumi-runner.ts login",
+    "infra:preview": "bun run scripts/src/pulumi-runner.ts preview",
+    "infra:up": "bun run scripts/src/pulumi-runner.ts up",
+    "infra:refresh": "bun run scripts/src/pulumi-runner.ts refresh",
+    "infra:outputs": "bun run scripts/src/pulumi-runner.ts outputs",
+    "vault:bootstrap": "bun run scripts/src/vault-bootstrap.ts",
+    "vault:sync": "bun run scripts/src/oci-vault-sync.ts",
+    "ssh:config": "bun run scripts/src/ssh-config.ts",
+    "mcp:oci": "bun run mcp/oci-server/src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.8.0"
+  }
+}

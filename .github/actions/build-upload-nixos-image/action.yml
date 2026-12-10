@@ -1,0 +1,76 @@
+name: Build & Upload NixOS ARM64 UEFI OCI Image
+description: Builds nixos#packages.aarch64-linux.oci-image on ARM64 and uploads qcow2 to OCI Object Storage
+
+runs:
+  using: composite
+  steps:
+    - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+    - name: Decrypt OCI upload credentials from config/oci.enc.env (masked)
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ ! -f "config/oci.enc.env" ]; then
+          exit 0
+        fi
+        if [ -z "${SOPS_AGE_KEY:-}" ]; then
+          echo "ERROR: config/oci.enc.env exists, but GitHub Secret SOPS_AGE_KEY is not set!"
+          exit 1
+        fi
+        DECRYPTED=$(nix run nixpkgs#sops -- --decrypt --input-type dotenv --output-type dotenv config/oci.enc.env)
+        while IFS= read -r line; do
+          case "$line" in
+            ""|\#* ) continue ;;
+          esac
+          key="${line%%=*}"
+          val="${line#*=}"
+          case "$key" in
+            OCI_NAMESPACE|OCI_REGION|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|CLOUDTOP_ASSETS_BUCKET|CLOUDTOP_NIXOS_IMAGE_OBJECT)
+              val="${val%$'\r'}"
+              val="${val#\"}" ; val="${val%\"}"
+              val="${val#\'}" ; val="${val%\'}"
+              case "$key" in
+                OCI_NAMESPACE|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY)
+                  [ -n "$val" ] && echo "::add-mask::$val"
+                  ;;
+              esac
+              if [ -z "${!key:-}" ] && [ -n "$val" ]; then
+                delim="SOPS_EOF_$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+                {
+                  printf '%s<<%s\n' "$key" "$delim"
+                  printf '%s\n' "$val"
+                  printf '%s\n' "$delim"
+                } >> "$GITHUB_ENV"
+              fi
+              ;;
+          esac
+        done <<< "$DECRYPTED"
+
+    - name: Build minimal NixOS ARM64 UEFI qcow2 image
+      shell: bash
+      run: |
+        nix build ./nixos#packages.aarch64-linux.oci-image -o result-oci-image
+        ls -lh result-oci-image/
+
+    - name: Upload qcow2 image to OCI Object Storage (S3 compatibility API)
+      shell: bash
+      env:
+        AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+        AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      run: |
+        set -euo pipefail
+        ASSETS_BUCKET="${CLOUDTOP_ASSETS_BUCKET:-my-cloudtop-assets}"
+        IMAGE_OBJECT="${CLOUDTOP_NIXOS_IMAGE_OBJECT:-images/nixos-cloudtop-aarch64.qcow2}"
+        IMAGE_FILE=$(find -L result-oci-image -maxdepth 2 -name '*.qcow2' | head -n 1)
+        if [ -z "$IMAGE_FILE" ]; then
+          echo "ERROR: Could not locate .qcow2 output in result-oci-image/"
+          exit 1
+        fi
+        AWS_CMD="aws"
+        if ! command -v aws >/dev/null 2>&1; then
+          AWS_CMD="nix run nixpkgs#awscli2 --"
+        fi
+        echo "Uploading $IMAGE_FILE -> s3://${ASSETS_BUCKET}/${IMAGE_OBJECT}"
+        $AWS_CMD s3 cp "$IMAGE_FILE" "s3://${ASSETS_BUCKET}/${IMAGE_OBJECT}" \
+          --endpoint-url "https://${OCI_NAMESPACE}.compat.objectstorage.${OCI_REGION}.oraclecloud.com" \
+          --region "${OCI_REGION}"

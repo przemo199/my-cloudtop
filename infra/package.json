@@ -1,0 +1,11 @@
+{
+  "name": "@my-cloudtop/infra",
+  "private": true,
+  "type": "module",
+  "main": "index.ts",
+  "dependencies": {
+    "@pulumi/oci": "^4.0.0",
+    "@pulumi/pulumi": "^3.160.0",
+    "zod": "^4.6.6"
+  }
+}

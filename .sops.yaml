@@ -1,0 +1,7 @@
+# SOPS encryption rules for my-cloudtop.
+# Run `bun run secrets:init` to generate your local age key and replace the placeholder below
+# with your real `age1...` PUBLIC key (never put your private key here!).
+creation_rules:
+  - path_regex: ^config/oci\.enc\.env$
+    age: >-
+      age1replace_me_run_bun_run_secrets_init

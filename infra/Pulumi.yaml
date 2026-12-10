@@ -1,0 +1,4 @@
+name: my-cloudtop-oci
+runtime: bun
+description: Oracle Cloud Infrastructure for personal NixOS ARM64 cloudtop (Always Free)
+main: index.ts

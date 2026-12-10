@@ -1,0 +1,79 @@
+# =============================================================================
+# Allowlist-first .gitignore
+# Everything is ignored by default unless explicitly part of this cloudtop setup.
+# =============================================================================
+*
+
+# Root files
+!.gitignore
+!.env.example
+!.sops.yaml
+!package.json
+!bun.lock
+!tsconfig.json
+!README.md
+!AGENTS.md
+!SECURITY.md
+
+# Setup directories
+!.githooks/
+!.githooks/**
+!.github/
+!.github/**
+!config/
+!config/oci.enc.env
+!infra/
+!infra/**
+!mcp/
+!mcp/**
+!nixos/
+!nixos/**
+!scripts/
+!scripts/**
+
+# =============================================================================
+# Explicit hard denylist (never commit secrets, keys, state, or build outputs)
+# =============================================================================
+**/.env
+**/.env.*
+!**/.env.example
+!config/oci.enc.env
+**/.secrets/
+**/.secrets/**
+**/secrets/
+**/secrets/**
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.jks
+**/*.age
+**/*.secret
+**/*.secrets.*
+**/id_rsa*
+**/id_ed25519*
+**/oci_config*
+**/*credentials*
+**/Pulumi.*.yaml
+!**/Pulumi.yaml
+!**/Pulumi.*.yaml.example
+
+# Dependencies, build artifacts, and disk images
+**/node_modules/
+**/node_modules/**
+**/dist/
+**/dist/**
+**/build/
+**/build/**
+**/.pulumi/
+**/.pulumi/**
+**/.direnv/
+**/.direnv/**
+**/result
+**/result-*
+**/*.qcow2
+**/*.img
+**/*.iso
+**/*.log
+**/.DS_Store
+**/Thumbs.db

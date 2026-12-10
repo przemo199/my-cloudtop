@@ -1,0 +1,157 @@
+name: Bootstrap & Deploy Cloudtop (All-in-One)
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_image_build:
+        description: "Skip rebuilding the NixOS .qcow2 image (reuse already uploaded image)"
+        type: boolean
+        default: false
+      ad_index:
+        description: "Optional Availability Domain index override (0, 1, or 2 — change if Free Tier A1 capacity is full)"
+        type: string
+        default: ""
+
+concurrency:
+  group: pulumi-oci-infra
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  phase1-foundation:
+    name: Phase 1 — Provision OCI Foundation (VCN, Vault, IAM, Bucket, 120 GB Volume)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: production
+    env:
+      SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
+      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+      OCI_PRIVATE_KEY_PASS_PHRASE: ${{ secrets.OCI_PRIVATE_KEY_PASS_PHRASE }}
+      OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
+      OCI_REGION: ${{ secrets.OCI_REGION }}
+      OCI_NAMESPACE: ${{ secrets.OCI_NAMESPACE }}
+      OCI_STATE_BUCKET: ${{ secrets.OCI_STATE_BUCKET }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_CONFIG_PASSPHRASE }}
+      CLOUDTOP_SSH_PUBLIC_KEY: ${{ secrets.CLOUDTOP_SSH_PUBLIC_KEY }}
+      CLOUDTOP_SSH_ALLOWED_CIDR: ${{ vars.CLOUDTOP_SSH_ALLOWED_CIDR }}
+      CLOUDTOP_ASSETS_BUCKET: ${{ vars.CLOUDTOP_ASSETS_BUCKET }}
+      CLOUDTOP_NIXOS_IMAGE_OBJECT: ${{ vars.CLOUDTOP_NIXOS_IMAGE_OBJECT }}
+      CLOUDTOP_PROTECT_CRITICAL: ${{ vars.CLOUDTOP_PROTECT_CRITICAL }}
+      PULUMI_STACK: ${{ vars.PULUMI_STACK }}
+      CLOUDTOP_AD_INDEX: ${{ inputs.ad_index || vars.CLOUDTOP_AD_INDEX }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-pulumi-sops
+
+      - name: Apply Phase 1 Foundation (CLOUDTOP_ENABLE_INSTANCE=false)
+        env:
+          CLOUDTOP_ENABLE_INSTANCE: "false"
+        run: bun run infra:up -- --yes
+
+  build-nixos-image:
+    name: Phase 1.5 — Build & Upload NixOS ARM64 UEFI Image
+    needs: [phase1-foundation]
+    if: ${{ !inputs.skip_image_build }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    environment: production
+    env:
+      SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
+      OCI_NAMESPACE: ${{ secrets.OCI_NAMESPACE }}
+      OCI_REGION: ${{ secrets.OCI_REGION }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      CLOUDTOP_ASSETS_BUCKET: ${{ vars.CLOUDTOP_ASSETS_BUCKET }}
+      CLOUDTOP_NIXOS_IMAGE_OBJECT: ${{ vars.CLOUDTOP_NIXOS_IMAGE_OBJECT }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-upload-nixos-image
+
+  phase2-launch-vm:
+    name: Phase 2 — Import NixOS Image & Launch Ampere ARM Cloudtop VM
+    needs: [phase1-foundation, build-nixos-image]
+    if: always() && needs.phase1-foundation.result == 'success' && (needs.build-nixos-image.result == 'success' || needs.build-nixos-image.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    env:
+      SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
+      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+      OCI_PRIVATE_KEY_PASS_PHRASE: ${{ secrets.OCI_PRIVATE_KEY_PASS_PHRASE }}
+      OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
+      OCI_REGION: ${{ secrets.OCI_REGION }}
+      OCI_NAMESPACE: ${{ secrets.OCI_NAMESPACE }}
+      OCI_STATE_BUCKET: ${{ secrets.OCI_STATE_BUCKET }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_CONFIG_PASSPHRASE }}
+      CLOUDTOP_SSH_PUBLIC_KEY: ${{ secrets.CLOUDTOP_SSH_PUBLIC_KEY }}
+      CLOUDTOP_SSH_ALLOWED_CIDR: ${{ vars.CLOUDTOP_SSH_ALLOWED_CIDR }}
+      CLOUDTOP_ASSETS_BUCKET: ${{ vars.CLOUDTOP_ASSETS_BUCKET }}
+      CLOUDTOP_NIXOS_IMAGE_OBJECT: ${{ vars.CLOUDTOP_NIXOS_IMAGE_OBJECT }}
+      CLOUDTOP_PROTECT_CRITICAL: ${{ vars.CLOUDTOP_PROTECT_CRITICAL }}
+      PULUMI_STACK: ${{ vars.PULUMI_STACK }}
+      CLOUDTOP_AD_INDEX: ${{ inputs.ad_index || vars.CLOUDTOP_AD_INDEX }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-pulumi-sops
+
+      - name: Launch Cloudtop VM & Reserved Public IP (CLOUDTOP_ENABLE_INSTANCE=true)
+        env:
+          CLOUDTOP_ENABLE_INSTANCE: "true"
+        run: bun run infra:up -- --yes
+
+      - name: Publish outputs to GitHub Step Summary
+        env:
+          REPO_IS_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "${REPO_IS_PRIVATE:-false}" != "true" ]; then
+            {
+              echo "## Cloudtop Deployed!"
+              echo ""
+              echo "Public repository detected — Reserved Public IP and OCI OCIDs are intentionally omitted from this public job summary."
+              echo ""
+              echo "### Next local commands (auto-read from private OCI state)"
+              echo '```powershell'
+              echo "bun run vault:bootstrap"
+              echo "bun run ssh:config"
+              echo "ssh cloudtop"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          OUT_JSON=$(bun run infra:outputs -- --json --show-secrets)
+          PUBLIC_IP=$(echo "$OUT_JSON" | jq -r '.publicIp // empty')
+          VAULT_ID=$(echo "$OUT_JSON" | jq -r '.vaultId // empty')
+          KEY_ID=$(echo "$OUT_JSON" | jq -r '.masterKeyId // empty')
+          {
+            echo "## Cloudtop Deployed!"
+            echo ""
+            echo "- **Reserved Public IP:** \`${PUBLIC_IP}\`"
+            echo "- **Vault OCID:** \`${VAULT_ID}\`"
+            echo "- **Master Key OCID:** \`${KEY_ID}\`"
+            echo ""
+            echo "### Next local commands"
+            echo '```powershell'
+            echo "bun run vault:bootstrap -- --vault-id ${VAULT_ID} --key-id ${KEY_ID}"
+            echo "bun run ssh:config -- --ip ${PUBLIC_IP}"
+            echo "ssh cloudtop"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

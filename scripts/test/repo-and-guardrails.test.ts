@@ -1,0 +1,591 @@
+import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  isValidIpv4Cidr,
+  loadInfraConfig,
+  normalizePemKey,
+} from "../../infra/src/config.ts";
+import {
+  SAFE_INSTANCE_ACTIONS,
+  assertMutationAllowed,
+} from "../../mcp/oci-server/src/tools.ts";
+import {
+  isOciNotFoundError,
+  resolveStateBucketTarget,
+} from "../src/bootstrap-state-bucket.ts";
+import { shouldMaskEnvKey, shouldMaskEnvValue } from "../src/ci-export-sops.ts";
+import {
+  formatDotEnv,
+  parseOciConfigSnippet,
+} from "../src/oci-bootstrap-helpers.ts";
+import { scanFileForPublicRepoLeaks } from "../src/pre-commit.ts";
+import { buildOciS3BackendUrl } from "../src/pulumi-runner.ts";
+import { extractAgeKeys, parseGitHubOwnerRepo } from "../src/setup.ts";
+import {
+  assertSafeSopsConfig,
+  assertSopsEncryptedDotEnv,
+  parseDotEnv,
+} from "../src/sops-env.ts";
+import { renderSshConfigBlock, upsertSshConfigBlock } from "../src/ssh-config.ts";
+import {
+  buildKomodoEnvContent,
+  buildResticEnvContent,
+  parseVaultBootstrapArgs,
+} from "../src/vault-bootstrap.ts";
+
+const REPO_ROOT = path.resolve(import.meta.dir, "..", "..");
+
+const BASE_ENV: Record<string, string> = {
+  OCI_TENANCY_OCID: "ocid1.tenancy.oc1..example",
+  OCI_USER_OCID: "ocid1.user.oc1..example",
+  OCI_FINGERPRINT: "aa:bb:cc:dd:ee:ff",
+  OCI_REGION: "eu-frankfurt-1",
+  OCI_PRIVATE_KEY_PATH: "/tmp/fake.pem",
+  OCI_COMPARTMENT_OCID: "ocid1.compartment.oc1..example",
+  OCI_NAMESPACE: "examplens",
+  CLOUDTOP_GITHUB_REPO: "octocat/my-cloudtop",
+  CLOUDTOP_SSH_PUBLIC_KEY: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@host",
+};
+
+describe("infra config guardrails", () => {
+  test("accepts Always Free A1.Flex defaults (4 OCPU, 24 GB RAM, 80+120 GB)", () => {
+    const cfg = loadInfraConfig(BASE_ENV);
+    expect(cfg.ocpus).toBe(4);
+    expect(cfg.memoryGb).toBe(24);
+    expect(cfg.bootVolumeGb).toBe(80);
+    expect(cfg.dataVolumeGb).toBe(120);
+    expect(cfg.enableInstance).toBe(false);
+    expect(cfg.protectCritical).toBe(true);
+    expect(cfg.assetsBucketName).toBe("my-cloudtop-assets");
+  });
+
+  test("rejects combined block storage over 200 GB Always Free limit", () => {
+    expect(() =>
+      loadInfraConfig({
+        ...BASE_ENV,
+        CLOUDTOP_BOOT_VOLUME_GB: "100",
+        CLOUDTOP_DATA_VOLUME_GB: "120",
+      }),
+    ).toThrow(/exceeds OCI Always Free limit of 200 GB/);
+  });
+
+  test("rejects OCPUs > 4 or RAM > 24 GB", () => {
+    expect(() => loadInfraConfig({ ...BASE_ENV, CLOUDTOP_OCPUS: "6" })).toThrow();
+    expect(() => loadInfraConfig({ ...BASE_ENV, CLOUDTOP_MEMORY_GB: "32" })).toThrow();
+  });
+
+  test("rejects accidentally passing a private key into CLOUDTOP_SSH_PUBLIC_KEY", () => {
+    expect(() =>
+      loadInfraConfig({
+        ...BASE_ENV,
+        CLOUDTOP_SSH_PUBLIC_KEY: "-----BEGIN OPENSSH PRIVATE KEY-----",
+      }),
+    ).toThrow(/OpenSSH public key/);
+  });
+
+  test("normalizes escaped-newline and base64-encoded PEM keys and trims empty passphrases", () => {
+    const pem = "-----BEGIN PRIVATE KEY-----\nabc123\n-----END PRIVATE KEY-----";
+    expect(normalizePemKey(pem.replace(/\n/g, "\\n"))).toBe(pem);
+    expect(normalizePemKey(Buffer.from(pem, "utf8").toString("base64"))).toBe(pem);
+
+    const cfg = loadInfraConfig({
+      ...BASE_ENV,
+      OCI_PRIVATE_KEY: Buffer.from(pem, "utf8").toString("base64"),
+      OCI_PRIVATE_KEY_PASS_PHRASE: "   ",
+    });
+    expect(cfg.privateKey).toBe(pem);
+    expect(cfg.privateKeyPassword).toBeUndefined();
+  });
+
+  test("rejects invalid IPv4 CIDRs, placeholder OCIDs, and non-PEM OCI_PRIVATE_KEY", () => {
+    expect(isValidIpv4Cidr("203.0.113.10/32")).toBe(true);
+    expect(isValidIpv4Cidr("0.0.0.0/0")).toBe(true);
+    expect(isValidIpv4Cidr("300.0.0.1/24")).toBe(false);
+    expect(isValidIpv4Cidr("10.0.0.1/40")).toBe(false);
+
+    expect(() =>
+      loadInfraConfig({ ...BASE_ENV, CLOUDTOP_SSH_ALLOWED_CIDR: "999.1.1.1/32" }),
+    ).toThrow(/valid IPv4 CIDR/);
+
+    expect(() =>
+      loadInfraConfig({ ...BASE_ENV, OCI_TENANCY_OCID: "ocid1.tenancy.oc1..replace_me" }),
+    ).toThrow(/placeholder/);
+
+    expect(() =>
+      loadInfraConfig({ ...BASE_ENV, OCI_PRIVATE_KEY: "replace_me_base64_encoded_pem" }),
+    ).toThrow(/valid PEM private key/);
+  });
+
+  test("allows InstancePrincipal auth mode without API key env vars", () => {
+    const cfg = loadInfraConfig({
+      OCI_AUTH_MODE: "InstancePrincipal",
+      OCI_TENANCY_OCID: BASE_ENV.OCI_TENANCY_OCID,
+      OCI_REGION: BASE_ENV.OCI_REGION,
+      OCI_COMPARTMENT_OCID: BASE_ENV.OCI_COMPARTMENT_OCID,
+      OCI_NAMESPACE: BASE_ENV.OCI_NAMESPACE,
+      CLOUDTOP_GITHUB_REPO: BASE_ENV.CLOUDTOP_GITHUB_REPO,
+      CLOUDTOP_SSH_PUBLIC_KEY: BASE_ENV.CLOUDTOP_SSH_PUBLIC_KEY,
+    });
+    expect(cfg.authMode).toBe("InstancePrincipal");
+  });
+});
+
+describe("Pulumi OCI S3 backend URL & state bucket bootstrap", () => {
+  test("constructs path-style OCI S3 compatibility URL", () => {
+    const url = buildOciS3BackendUrl({
+      OCI_STATE_BUCKET: "my-cloudtop-state",
+      OCI_NAMESPACE: "myns123",
+      OCI_REGION: "eu-frankfurt-1",
+    });
+    expect(url).toBe(
+      "s3://my-cloudtop-state?endpoint=myns123.compat.objectstorage.eu-frankfurt-1.oraclecloud.com&region=eu-frankfurt-1&s3ForcePathStyle=true",
+    );
+  });
+
+  test("resolves default state bucket target & detects OCI 404 errors", () => {
+    const target = resolveStateBucketTarget({
+      OCI_TENANCY_OCID: "ocid1.tenancy.oc1..example",
+    });
+    expect(target.bucketName).toBe("my-cloudtop-state");
+    expect(target.compartmentId).toBe("ocid1.tenancy.oc1..example");
+    expect(target.namespace).toBeUndefined();
+
+    expect(isOciNotFoundError({ statusCode: 404 })).toBe(true);
+    expect(isOciNotFoundError({ serviceCode: "BucketNotFound" })).toBe(true);
+    expect(isOciNotFoundError({ statusCode: 403 })).toBe(false);
+    expect(isOciNotFoundError(new Error("boom"))).toBe(false);
+  });
+});
+
+describe("OCI MCP server safety & stdio protocol", () => {
+  test("never exposes TERMINATE as a safe power action", () => {
+    expect((SAFE_INSTANCE_ACTIONS as readonly string[]).includes("TERMINATE")).toBe(false);
+  });
+
+  test("blocks mutations unless both OCI_MCP_ALLOW_MUTATIONS=true and confirm=true", () => {
+    expect(() => assertMutationAllowed(false, true, "SOFTRESET")).toThrow(/read-only mode/);
+    expect(() => assertMutationAllowed(true, false, "SOFTRESET")).toThrow(/confirm=true/);
+    expect(() => assertMutationAllowed(true, true, "SOFTRESET")).not.toThrow();
+  });
+
+  test("boots over stdio and serves initialize + tools/list with all 10 OCI tools", async () => {
+    const proc = Bun.spawn(["bun", "run", "mcp/oci-server/src/index.ts"], {
+      cwd: REPO_ROOT,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const initReq = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "test-client", version: "1.0.0" },
+      },
+    });
+    const initializedNotif = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "notifications/initialized",
+    });
+    const listToolsReq = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/list",
+      params: {},
+    });
+
+    proc.stdin.write(`${initReq}\n${initializedNotif}\n${listToolsReq}\n`);
+    proc.stdin.end();
+
+    const stdout = await new Response(proc.stdout).text();
+    const stderr = await new Response(proc.stderr).text();
+    await proc.exited;
+
+    expect(stderr.trim()).toBe("");
+    const messages = stdout
+      .split(/\r?\n/)
+      .filter((line) => line.trim().startsWith("{"))
+      .map((line) => JSON.parse(line) as { id?: number; result?: { tools?: Array<{ name: string }> } });
+
+    const listResp = messages.find((m) => m.id === 2);
+    expect(listResp).toBeDefined();
+    const toolNames = (listResp?.result?.tools ?? []).map((t) => t.name);
+    expect(toolNames).toContain("oci_whoami");
+    expect(toolNames).toContain("oci_list_instances");
+    expect(toolNames).toContain("oci_check_a1_capacity");
+    expect(toolNames).toContain("oci_list_volumes");
+    expect(toolNames).toContain("oci_list_vault_secrets");
+    expect(toolNames).toContain("oci_instance_action");
+    expect(toolNames.length).toBe(10);
+  });
+});
+
+describe("sops + age encryption guards", () => {
+  test("parses dotenv values while skipping comments and sops metadata keys", () => {
+    const parsed = parseDotEnv(`
+      # comment
+      OCI_REGION=eu-frankfurt-1
+      CLOUDTOP_SSH_PUBLIC_KEY="ssh-ed25519 AAAA test"
+      sops_version=3.9.4
+      sops_mac=ENC[AES256_GCM,data:abc]
+    `);
+    expect(parsed).toEqual({
+      OCI_REGION: "eu-frankfurt-1",
+      CLOUDTOP_SSH_PUBLIC_KEY: "ssh-ed25519 AAAA test",
+    });
+  });
+
+  test("accepts valid SOPS-encrypted dotenv files", () => {
+    const valid = [
+      "OCI_REGION=ENC[AES256_GCM,data:abc==,iv:123==,tag:456==,type:str]",
+      "OCI_PRIVATE_KEY=ENC[AES256_GCM,data:def==,iv:789==,tag:012==,type:str]",
+      "sops_mac=ENC[AES256_GCM,data:mac==,iv:111==,tag:222==,type:str]",
+      "sops_version=3.9.4",
+    ].join("\n");
+    expect(() => assertSopsEncryptedDotEnv(valid)).not.toThrow();
+  });
+
+  test("rejects plaintext values or missing SOPS metadata in config/oci.enc.env", () => {
+    const plaintextLeak = [
+      "OCI_REGION=eu-frankfurt-1",
+      "sops_mac=ENC[AES256_GCM,data:mac==,iv:111==,tag:222==,type:str]",
+      "sops_version=3.9.4",
+    ].join("\n");
+    expect(() => assertSopsEncryptedDotEnv(plaintextLeak)).toThrow(/UNENCRYPTED plaintext/);
+
+    expect(() => assertSopsEncryptedDotEnv("OCI_REGION=eu-frankfurt-1")).toThrow();
+  });
+
+  test("rejects AGE-SECRET-KEY private keys inside .sops.yaml", () => {
+    expect(() =>
+      assertSafeSopsConfig("creation_rules:\n  - age: age1publickeyonly\n"),
+    ).not.toThrow();
+    expect(() =>
+      assertSafeSopsConfig("creation_rules:\n  - age: AGE-SECRET-KEY-1LEAKED\n"),
+    ).toThrow(/AGE-SECRET-KEY/);
+  });
+
+  test("masks sensitive CI keys without corrupting logs on short booleans/digits/branches", () => {
+    expect(shouldMaskEnvKey("OCI_PRIVATE_KEY")).toBe(true);
+    expect(shouldMaskEnvKey("AWS_SECRET_ACCESS_KEY")).toBe(true);
+    expect(shouldMaskEnvKey("PULUMI_CONFIG_PASSPHRASE")).toBe(true);
+    expect(shouldMaskEnvKey("OCI_TENANCY_OCID")).toBe(true);
+    expect(shouldMaskEnvKey("OCI_NAMESPACE")).toBe(true);
+    expect(shouldMaskEnvKey("CLOUDTOP_SSH_ALLOWED_CIDR")).toBe(true);
+    expect(shouldMaskEnvKey("CLOUDTOP_SSH_PUBLIC_KEY")).toBe(true);
+    expect(shouldMaskEnvKey("OCI_REGION")).toBe(true);
+    expect(shouldMaskEnvKey("OCI_STATE_BUCKET")).toBe(true);
+
+    expect(shouldMaskEnvValue("CLOUDTOP_SSH_ALLOWED_CIDR", "203.0.113.10/32")).toBe(true);
+    expect(shouldMaskEnvValue("CLOUDTOP_SSH_ALLOWED_CIDR", "0.0.0.0/0")).toBe(false);
+    expect(shouldMaskEnvValue("OCI_REGION", "eu-frankfurt-1")).toBe(true);
+
+    expect(shouldMaskEnvKey("CLOUDTOP_AD_INDEX")).toBe(false);
+    expect(shouldMaskEnvKey("CLOUDTOP_ENABLE_INSTANCE")).toBe(false);
+    expect(shouldMaskEnvKey("CLOUDTOP_GITHUB_BRANCH")).toBe(false);
+    expect(shouldMaskEnvKey("PULUMI_STACK")).toBe(false);
+  });
+});
+
+describe("setup, vault bootstrap & ssh config automation helpers", () => {
+  test("parses OCI Console snippet and multi-profile ~/.oci/config files", () => {
+    const snippet = `
+      [DEFAULT]
+      user=ocid1.user.oc1..aaa
+      fingerprint=aa:bb:cc
+      tenancy=ocid1.tenancy.oc1..bbb
+      region=eu-frankfurt-1
+      key_file=~/.oci/oci_api_key.pem
+
+      [OTHER]
+      region=us-ashburn-1
+    `;
+    expect(parseOciConfigSnippet(snippet, "DEFAULT")).toEqual({
+      user: "ocid1.user.oc1..aaa",
+      fingerprint: "aa:bb:cc",
+      tenancy: "ocid1.tenancy.oc1..bbb",
+      region: "eu-frankfurt-1",
+      keyFile: "~/.oci/oci_api_key.pem",
+    });
+    expect(parseOciConfigSnippet(snippet, "OTHER")).toEqual({
+      region: "us-ashburn-1",
+    });
+  });
+
+  test("extracts age keys and GitHub owner/repo from SSH and HTTPS remotes", () => {
+    const keys = extractAgeKeys(
+      "# created: 2026-12-10\n# public key: age1abc123xyz\nAGE-SECRET-KEY-1XYZ987ABC\n",
+    );
+    expect(keys.publicKey).toBe("age1abc123xyz");
+    expect(keys.secretKey).toBe("AGE-SECRET-KEY-1XYZ987ABC");
+
+    expect(parseGitHubOwnerRepo("https://github.com/alice/my-cloudtop.git")).toBe("alice/my-cloudtop");
+    expect(parseGitHubOwnerRepo("git@github.com:alice/my-cloudtop.git")).toBe("alice/my-cloudtop");
+    expect(parseGitHubOwnerRepo("https://gitlab.com/alice/foo.git")).toBeUndefined();
+  });
+
+  test("formats dotenv, Komodo env, restic env, and parses vault bootstrap flags", () => {
+    const envText = formatDotEnv({ A: "1", B: "two" });
+    expect(envText).toContain("A=1\nB=two\n");
+
+    const komodo = buildKomodoEnvContent({
+      dbPassword: "dbp",
+      passkey: "pk",
+      adminPassword: "ap",
+    });
+    expect(komodo).toContain("KOMODO_DB_PASSWORD=dbp");
+    expect(komodo).toContain("KOMODO_PASSKEY=pk");
+    expect(komodo).toContain("KOMODO_INIT_ADMIN_USERNAME=admin");
+    expect(komodo).toContain("KOMODO_INIT_ADMIN_PASSWORD=ap");
+
+    const restic = buildResticEnvContent({
+      accessKeyId: "ak",
+      secretAccessKey: "sk",
+      resticPassword: "rp",
+    });
+    expect(restic).toContain("AWS_ACCESS_KEY_ID=ak");
+    expect(restic).toContain("AWS_SECRET_ACCESS_KEY=sk");
+    expect(restic).toContain("RESTIC_PASSWORD=rp");
+
+    expect(
+      parseVaultBootstrapArgs(["--vault-id", "ocid1.vault", "--key-id", "ocid1.key", "--rotate", "--skip-deploy-key"]),
+    ).toEqual({
+      vaultId: "ocid1.vault",
+      masterKeyId: "ocid1.key",
+      rotate: true,
+      skipDeployKey: true,
+    });
+  });
+
+  test("idempotently inserts and updates managed ~/.ssh/config block without touching existing hosts", () => {
+    const existing = "Host work-server\n    HostName 10.1.2.3\n    User alice\n";
+    const inserted = upsertSshConfigBlock(existing, "129.159.10.20");
+    expect(inserted).toContain("Host work-server");
+    expect(inserted).toContain("HostName 129.159.10.20");
+    expect(inserted).toContain("Host cloudtop-komodo");
+    expect(inserted).toContain("LocalForward 9120 127.0.0.1:9120");
+    expect(inserted).toContain("LocalForward 3389 127.0.0.1:3389");
+    expect(inserted).toContain("LocalForward 3773 127.0.0.1:3773");
+
+    const updated = upsertSshConfigBlock(inserted, "130.61.99.88");
+    expect(updated).toContain("Host work-server");
+    expect(updated).toContain("HostName 130.61.99.88");
+    expect(updated).not.toContain("129.159.10.20");
+    expect(updated.match(/^Host cloudtop$/gm)?.length).toBe(1);
+    expect(updated.match(/>>> my-cloudtop managed block >>>/g)?.length).toBe(1);
+  });
+});
+
+describe("allowlist-first .gitignore safety", () => {
+  function isIgnored(relPath: string): boolean {
+    const proc = Bun.spawnSync(["git", "check-ignore", "--no-index", "-q", relPath], {
+      cwd: REPO_ROOT,
+    });
+    return proc.exitCode === 0;
+  }
+
+  test("ignores unrelated files and all secret/key/state patterns", () => {
+    const mustIgnore = [
+      "random-notes.txt",
+      "scratch/experiment.ts",
+      ".env",
+      ".env.local",
+      "config/.env",
+      "config/plain.env",
+      "config/notes.txt",
+      "config/keys.age",
+      "infra/.env",
+      "infra/oci_api_key.pem",
+      "infra/private.key",
+      "infra/Pulumi.prod.yaml",
+      "scripts/id_ed25519",
+      "nixos/result",
+      "nixos/cloudtop.qcow2",
+      "mcp/oci-server/.secrets/token.txt",
+      "node_modules/foo/index.js",
+    ];
+    for (const p of mustIgnore) {
+      expect(isIgnored(p), `expected "${p}" to be ignored`).toBe(true);
+    }
+  });
+
+  test("allows tracked setup files", () => {
+    const mustTrack = [
+      ".gitignore",
+      ".env.example",
+      ".sops.yaml",
+      "config/oci.enc.env",
+      "package.json",
+      "bun.lock",
+      "tsconfig.json",
+      "README.md",
+      "AGENTS.md",
+      "SECURITY.md",
+      ".githooks/pre-commit",
+      ".github/dependabot.yml",
+      "infra/index.ts",
+      "infra/Pulumi.yaml",
+      "mcp/oci-server/src/index.ts",
+      "nixos/flake.nix",
+      "nixos/modules/hardware-oci.nix",
+      "nixos/modules/dev-toolchains.nix",
+      "scripts/src/doctor.ts",
+      "scripts/src/setup.ts",
+      "scripts/src/sops-env.ts",
+      "scripts/src/vault-bootstrap.ts",
+      "scripts/src/ssh-config.ts",
+      ".github/workflows/infra.yml",
+      ".github/workflows/bootstrap-deploy.yml",
+      ".github/actions/setup-pulumi-sops/action.yml",
+      ".github/actions/build-upload-nixos-image/action.yml",
+    ];
+    for (const p of mustTrack) {
+      expect(isIgnored(p), `expected "${p}" NOT to be ignored`).toBe(false);
+    }
+  });
+});
+
+describe("security hardening & supply-chain guardrails", () => {
+  function readRepoFile(relPath: string): string {
+    return fs.readFileSync(path.join(REPO_ROOT, relPath), "utf8");
+  }
+
+  test("rejects newline/config-directive injection in ~/.ssh/config generator", () => {
+    expect(() => renderSshConfigBlock("129.159.1.2\nProxyCommand calc")).toThrow();
+    expect(() => renderSshConfigBlock("129.159.1.2", "~/.ssh/id_ed25519\nProxyCommand sh")).toThrow();
+    expect(() => renderSshConfigBlock("129.159.1.2", "~/.ssh/id_ed25519", "cloudtop *")).toThrow();
+  });
+
+  test("blocks Docker containers from reaching OCI IMDS (169.254.169.254)", () => {
+    const sysBase = readRepoFile("nixos/modules/system-base.nix");
+    expect(sysBase).toContain("DOCKER-USER");
+    expect(sysBase).toContain("169.254.169.254/32 -j DROP");
+    expect(sysBase).toContain('PermitRootLogin = "no"');
+  });
+
+  test("forbids hardcoded Komodo fallback passwords and gates startup on OCI Vault secret", () => {
+    const komodo = readRepoFile("nixos/modules/docker-komodo.nix");
+    expect(komodo).not.toContain("changeme_via_oci_vault");
+    expect(komodo).toContain('ConditionPathExists = "/run/cloudtop-secrets/komodo.env"');
+    expect(komodo).toContain("required: true");
+  });
+
+  test("enforces pinned GitHub SSH host key, --ignore-scripts, and no root SSH on bootstrap image", () => {
+    const vaultSync = readRepoFile("nixos/modules/vault-and-sync.nix");
+    expect(vaultSync).toContain("StrictHostKeyChecking=yes");
+    expect(vaultSync).not.toContain("StrictHostKeyChecking=accept-new");
+    expect(vaultSync).toContain("AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl");
+    expect(vaultSync).toContain("bun add --ignore-scripts oci-common oci-secrets");
+
+    const baseImage = readRepoFile("nixos/modules/base-image.nix");
+    expect(baseImage).toContain('PermitRootLogin = "no"');
+  });
+
+  test("enforces Pulumi Always Free guardrails, least-privilege IAM, and secret provider inputs", () => {
+    const securityTs = readRepoFile("infra/src/security.ts");
+    expect(securityTs).toContain('vaultType: "DEFAULT"');
+    expect(securityTs).toContain('protectionMode: "SOFTWARE"');
+    expect(securityTs).toContain("use compute-capacity-reports");
+    expect(securityTs).not.toContain("manage compute-capacity-reports");
+
+    const providerTs = readRepoFile("infra/src/provider.ts");
+    expect(providerTs).toContain("pulumi.secret(config.privateKey)");
+    expect(providerTs).toContain("pulumi.secret(config.privateKeyPassword)");
+
+    const indexTs = readRepoFile("infra/index.ts");
+    expect(indexTs).toContain("pulumi.secret(compute.reservedPublicIp.ipAddress)");
+    expect(indexTs).toContain("pulumi.secret(security.vault.id)");
+    expect(indexTs).toContain("pulumi.secret(security.masterKey.id)");
+
+    const networkTs = readRepoFile("infra/src/network.ts");
+    expect(networkTs).toContain("pulumi.secret(config.sshAllowedCidr)");
+
+    const computeTs = readRepoFile("infra/src/compute.ts");
+    expect(computeTs).toContain("pulumi.secret(config.sshPublicKey)");
+  });
+
+  test("enforces SHA-pinned GitHub Actions, fork-PR isolation, production environment, and zero unsafe interpolations", () => {
+    const setupAction = readRepoFile(".github/actions/setup-pulumi-sops/action.yml");
+    expect(setupAction).toContain("sha256sum -c -");
+    expect(setupAction).toContain("5488e32bc471de7982ad895dd054bbab3ab91c417a118426134551e9626e4e85");
+
+    const bootstrapWf = readRepoFile(".github/workflows/bootstrap-deploy.yml");
+    expect(bootstrapWf).toContain("github.event.repository.private");
+    expect(bootstrapWf).toContain("environment: production");
+
+    const infraWf = readRepoFile(".github/workflows/infra.yml");
+    expect(infraWf).toContain("github.event.pull_request.head.repo.full_name == github.repository");
+    expect(infraWf).toContain("environment: production");
+
+    const workflowFiles = [
+      ".github/workflows/ci.yml",
+      ".github/workflows/infra.yml",
+      ".github/workflows/build-nixos-image.yml",
+      ".github/workflows/bootstrap-deploy.yml",
+      ".github/actions/setup-pulumi-sops/action.yml",
+      ".github/actions/build-upload-nixos-image/action.yml",
+    ];
+    for (const wfPath of workflowFiles) {
+      const content = readRepoFile(wfPath);
+      expect(content, `${wfPath} must never use pull_request_target`).not.toContain(
+        "pull_request_target",
+      );
+      // Every third-party `uses:` must be pinned to a full 40-char commit SHA (not mutable @vN or @main)
+      const externalUses = content.match(/uses:\s+(?!\.\/)([^\s#]+)/g) ?? [];
+      for (const u of externalUses) {
+        expect(u, `${wfPath}: external action "${u}" must be pinned to a 40-char commit SHA`).toMatch(
+          /@[0-9a-f]{40}$/,
+        );
+      }
+      // Every checkout step must disable git credential persistence
+      if (content.includes("actions/checkout@")) {
+        expect(content, `${wfPath} must set persist-credentials: false on actions/checkout`).toContain(
+          "persist-credentials: false",
+        );
+      }
+      // Verify no `${{ ... }}` expression is embedded inside a `run:` shell script block
+      const runBlocks = content.match(/run:\s*\|[\s\S]*?(?=\n\s*- name:|\n\s*- uses:|\n\s*[a-z_-]+:|$)/g) ?? [];
+      for (const block of runBlocks) {
+        expect(block, `${wfPath} must pass GitHub expressions via env: instead of inline in run:`).not.toContain(
+          "${{",
+        );
+      }
+    }
+  });
+
+  test("pre-commit scanner blocks leaked private keys, real OCIDs, GitHub PATs, and personal SSH keys", () => {
+    expect(
+      scanFileForPublicRepoLeaks("infra/foo.ts", "const k = '-----BEGIN RSA PRIVATE KEY-----';"),
+    ).not.toEqual([]);
+    expect(
+      scanFileForPublicRepoLeaks(
+        "infra/foo.ts",
+        "const id = 'ocid1.tenancy.oc1..aaaaaaaa1234567890abcdefghijklmnopqrstuvwxyz1234567890';",
+      ),
+    ).not.toEqual([]);
+    expect(
+      scanFileForPublicRepoLeaks("README.md", "token: ghp_1234567890abcdefghijklmnopqrstuvwxyz1234"),
+    ).not.toEqual([]);
+    expect(
+      scanFileForPublicRepoLeaks(
+        "nixos/modules/system-base.nix",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPersonalKeyMaterialThatShouldNeverBeCommitted12 user@laptop",
+      ),
+    ).not.toEqual([]);
+    // Official GitHub SSH host key pinned in vault-and-sync.nix is explicitly allowed
+    expect(
+      scanFileForPublicRepoLeaks(
+        "nixos/modules/vault-and-sync.nix",
+        "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+      ),
+    ).toEqual([]);
+    // .env.example placeholders are clean
+    expect(
+      scanFileForPublicRepoLeaks(".env.example", readRepoFile(".env.example")),
+    ).toEqual([]);
+  });
+});

@@ -1,0 +1,38 @@
+name: Build & Upload NixOS ARM64 OCI Image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "nixos/flake.nix"
+      - "nixos/modules/hardware-oci.nix"
+      - "nixos/modules/base-image.nix"
+      - ".github/actions/build-upload-nixos-image/**"
+
+concurrency:
+  group: build-nixos-oci-image
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-upload:
+    name: Build NixOS aarch64 UEFI qcow2 & Upload to OCI Object Storage
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    environment: production
+    env:
+      SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
+      OCI_NAMESPACE: ${{ secrets.OCI_NAMESPACE }}
+      OCI_REGION: ${{ secrets.OCI_REGION }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      CLOUDTOP_ASSETS_BUCKET: ${{ vars.CLOUDTOP_ASSETS_BUCKET }}
+      CLOUDTOP_NIXOS_IMAGE_OBJECT: ${{ vars.CLOUDTOP_NIXOS_IMAGE_OBJECT }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-upload-nixos-image

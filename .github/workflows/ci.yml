@@ -1,0 +1,56 @@
+name: CI — Validate TypeScript, Tests, Secrets & Nix Flake
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  bun-validate:
+    name: Typecheck, Tests & Secret Hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: latest
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: TypeScript typecheck
+        run: bun run typecheck
+
+      - name: Run unit & security guardrail tests
+        run: bun test
+
+      - name: Verify SOPS encryption & zero tracked plaintext secrets
+        run: |
+          bun run secrets:check
+          bun run scripts/src/pre-commit.ts --all
+          if git ls-files | grep -E '(^|/)\.env($|\.(?!example$))|\.(pem|key|p12|pfx|age|secret)$|(^|/)Pulumi\.[^/]+\.yaml$' | grep -vE '(^|/)Pulumi\.yaml$'; then
+            echo "ERROR: Plaintext sensitive file tracked in Git!"
+            exit 1
+          fi
+
+  nix-check:
+    name: Evaluate NixOS aarch64 Flake
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+      - name: Check NixOS flake evaluation
+        run: nix flake check ./nixos --no-build

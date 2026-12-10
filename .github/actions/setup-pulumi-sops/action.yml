@@ -1,0 +1,48 @@
+name: Setup Bun, Pulumi, and SOPS-decrypted OCI Environment
+description: Installs Bun, Pulumi, workspace deps, and decrypts config/oci.enc.env into masked GITHUB_ENV
+
+inputs:
+  sops_version:
+    description: SOPS binary release tag to install on Linux x64 runners
+    default: "v3.9.4"
+  sops_sha256:
+    description: Expected SHA256 checksum for sops-<sops_version>.linux.amd64
+    default: "5488e32bc471de7982ad895dd054bbab3ab91c417a118426134551e9626e4e85"
+
+runs:
+  using: composite
+  steps:
+    - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: latest
+
+    - uses: pulumi/actions@8582a9e8cc630786854029b4e09281acd6794b58 # v6.6.1
+      with:
+        pulumi-version: latest
+
+    - name: Install Bun dependencies
+      shell: bash
+      run: bun install --frozen-lockfile
+
+    - name: Install SOPS (SHA256-verified) & decrypt config/oci.enc.env in memory (masked)
+      shell: bash
+      env:
+        SOPS_VERSION: ${{ inputs.sops_version }}
+        SOPS_SHA256: ${{ inputs.sops_sha256 }}
+        DEFAULT_GITHUB_REPO: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        if [ -f "config/oci.enc.env" ]; then
+          if [ -z "${SOPS_SHA256:-}" ]; then
+            echo "ERROR: sops_sha256 input is required to verify the SOPS binary checksum."
+            exit 1
+          fi
+          curl -fsSL "https://github.com/getsops/sops/releases/download/${SOPS_VERSION}/sops-${SOPS_VERSION}.linux.amd64" -o /usr/local/bin/sops
+          echo "${SOPS_SHA256}  /usr/local/bin/sops" | sha256sum -c -
+          chmod +x /usr/local/bin/sops
+          bun run scripts/src/ci-export-sops.ts
+          echo "CLOUDTOP_SKIP_SOPS=true" >> "$GITHUB_ENV"
+        fi
+        if [ -z "${CLOUDTOP_GITHUB_REPO:-}" ]; then
+          echo "CLOUDTOP_GITHUB_REPO=${DEFAULT_GITHUB_REPO}" >> "$GITHUB_ENV"
+        fi

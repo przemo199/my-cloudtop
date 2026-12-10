@@ -1,0 +1,15 @@
+{
+  "name": "@my-cloudtop/scripts",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "oci-common": "^2.100.0",
+    "oci-core": "^2.100.0",
+    "oci-identity": "^2.100.0",
+    "oci-keymanagement": "^2.100.0",
+    "oci-objectstorage": "^2.100.0",
+    "oci-secrets": "^2.100.0",
+    "oci-vault": "^2.100.0",
+    "zod": "^4.6.6"
+  }
+}
