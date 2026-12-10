@@ -24,7 +24,12 @@ Declarative **Oracle Cloud Infrastructure (OCI)** Always Free **NixOS ARM64 (`aa
 
 ## How to Create and Deploy This Server (Automated Walkthrough)
 
-Only **one** manual step is required in the Oracle Cloud Console (creating your initial API Key). Everything else — compartment, Customer Secret Key, Object Storage state bucket, SSH key, `sops` + `age` encryption, private GitHub repo + `SOPS_AGE_KEY`, Phase 1 → NixOS image build → Phase 2 VM launch, OCI Vault secrets, and `~/.ssh/config` aliases — is automated.
+> **OCI Account Prerequisite (PAYG or Active Free Trial for Custom Image Import):**
+> Launching the VM from the custom NixOS ARM64 `.qcow2` image requires a non-zero OCI `custom-image-count` quota — which is available on **Pay-As-You-Go (PAYG)** accounts or during a new account's **30-day Free Trial**. Expired non-PAYG Always Free accounts have `custom-image-count = 0` and will fail Phase 2 image import (`400-QuotaExceeded`) unless upgraded to PAYG.
+>
+> Staying within Always Free limits on PAYG costs **$0/mo** (and also unlocks priority Ampere A1.Flex capacity and disables 7-day idle reclamation). Once the VM is launched, set **`CLOUDTOP_KEEP_CUSTOM_IMAGE=false`** to delete the ~3 GB imported custom image cleanly without touching the running VM, keeping **100%** of your live OCI resources strictly Always Free ($0/mo).
+
+Only **one** manual step is required in the Oracle Cloud Console (creating your initial API Key). Everything else — compartment, Customer Secret Key, Object Storage state bucket, SSH key, `sops` + `age` encryption, GitHub repo + secrets, Phase 1 → NixOS image build → Phase 2 VM launch, OCI Vault secrets, and `~/.ssh/config` aliases — is automated.
 
 ### Step 1 — Create Your Initial OCI API Key (One-Time in OCI Console)
 
@@ -108,7 +113,7 @@ bun run vault:bootstrap
 bun run ssh:config
 ```
 
-*(Also flip `CLOUDTOP_ENABLE_INSTANCE=true` inside `config/oci.enc.env` via `bun run secrets:edit` and push `main` so future `infra.yml` runs on PR/merge keep the VM enabled!)*
+*(Also set `CLOUDTOP_ENABLE_INSTANCE=true` and `CLOUDTOP_KEEP_CUSTOM_IMAGE=false` in your GitHub `production` Environment variables or `config/oci.enc.env` and apply `infra.yml` so future runs keep the VM enabled while deleting the ~3 GB custom image for strictly $0/mo Always Free operation!)*
 
 ---
 
