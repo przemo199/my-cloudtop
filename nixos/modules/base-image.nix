@@ -16,6 +16,7 @@ in
   # On first boot, grows / to fill the 80 GB OCI boot volume, registers the Nix store DB,
   # reads OCI Instance Metadata, and switches into nixosConfigurations.cloudtop.
   image.repart = {
+    enable = true;
     name = "nixos-cloudtop-aarch64";
     compression.enable = false;
     partitions = {
