@@ -19,11 +19,11 @@ This repository declaratively manages a personal **Oracle Cloud Infrastructure (
 
 ## Repository Map
 
-- `infra/` — Pulumi (`runtime: bun`, TypeScript, `@pulumi/oci`) provisioning VCN, NSG, Standard Default Vault + software key, Instance Principal IAM, Assets/Backups bucket, NixOS custom image import, A1.Flex VM, and 120 GB `/data` volume.
+- `infra/` — Pulumi (`runtime: bun`, TypeScript, `@pulumi/oci`) provisioning VCN, NSG, Standard Default Vault + software key, Instance Principal IAM, Assets/Backups bucket, Always Free Ubuntu ARM64 VM for `nixos-anywhere` by default (optional custom NixOS `.qcow2` image import when `CLOUDTOP_USE_CUSTOM_IMAGE=true`), A1.Flex VM, and 120 GB `/data` volume.
 - `oci-mcp-server` (npm dependency in root `package.json`) — Standalone runtime-agnostic OCI MCP server (`bun run --silent mcp:oci`, `npx -y oci-mcp-server`, `bunx oci-mcp-server`; source at `przemo199/oci-mcp-server`, 31 tools across 8 toolsets). Auto-authenticates via env vars / optional SOPS dotenv / `~/.oci/config` locally or Instance Principal on OCI VMs, and provides shared OCI auth helpers wrapped by `scripts/src/oci-auth.ts`.
-- `nixos/` — Declarative NixOS `aarch64-linux` flake (`nixos/flake.nix`) containing both the minimal `qcow-efi` OCI bootstrap image (`packages.aarch64-linux.oci-image`) and the full cloudtop (`nixosConfigurations.cloudtop`).
-- `scripts/` — Bun TypeScript utilities (`setup.ts`, `doctor.ts`, `pre-commit.ts`, `sops-env.ts`, `sops-init.ts`, `oci-auth.ts`, `bootstrap-state-bucket.ts`, `check-a1-ready.ts`, `oci-bootstrap-helpers.ts`, `vault-bootstrap.ts`, `ssh-config.ts`, `pulumi-runner.ts`, `oci-vault-sync.ts`, `ci-export-sops.ts`).
-- `.github/workflows/` — CI validation (`ci.yml`), one-click chained bootstrap (`bootstrap-deploy.yml`), ARM64 NixOS image builder (`build-nixos-image.yml`), Pulumi preview/apply (`infra.yml`), and automated A1.Flex capacity retry (`retry-launch-vm.yml`).
+- `nixos/` — Declarative NixOS `aarch64-linux` flake (`nixos/flake.nix`) containing `nixosConfigurations.cloudtop` (with `disko` boot-disk layout in `modules/disko-oci.nix` for `nixos-anywhere`, `disko.enableConfig = false` to preserve label-based mounts and `/data` isolation) plus optional `packages.aarch64-linux.oci-image` (`qcow-efi` custom image).
+- `scripts/` — Bun TypeScript utilities (`setup.ts`, `doctor.ts`, `pre-commit.ts`, `sops-env.ts`, `sops-init.ts`, `oci-auth.ts`, `bootstrap-state-bucket.ts`, `check-a1-ready.ts`, `oci-bootstrap-helpers.ts`, `vault-bootstrap.ts`, `ssh-config.ts`, `vm-install-nixos.ts`, `pulumi-runner.ts`, `oci-vault-sync.ts`, `ci-export-sops.ts`).
+- `.github/workflows/` — CI validation (`ci.yml`), one-click chained bootstrap (`bootstrap-deploy.yml`, defaults to `nixos-anywhere` with ephemeral SSH key), manual opt-in ARM64 NixOS image builder (`build-nixos-image.yml`), Pulumi preview/apply (`infra.yml`), and automated A1.Flex capacity retry (`retry-launch-vm.yml`).
 
 ## Common Commands
 
@@ -38,6 +38,7 @@ bun run secrets:scan     # Scan all repo files for leaked private keys, OCIDs, t
 bun run infra:bootstrap  # Idempotently create the private OCI Pulumi state bucket & print OCI_NAMESPACE
 bun run vault:bootstrap  # Populate github-deploy-key, komodo-env, and restic-env in OCI Vault (+ GitHub Deploy Key)
 bun run ssh:config       # Write `cloudtop` + tunnel aliases into ~/.ssh/config using Reserved Public IP
+bun run vm:install-nixos # Convert fresh OCI Ubuntu ARM64 VM into NixOS (#cloudtop) via nixos-anywhere (Nix/WSL2/Docker)
 bun run typecheck        # Strict TypeScript check across infra/ and scripts/
 bun test                 # Unit tests (config guardrails, SOPS verification, MCP safety, SSH config, .gitignore)
 bun run infra:preview    # Decrypt config/oci.enc.env in memory & preview Pulumi changes

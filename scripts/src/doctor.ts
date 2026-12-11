@@ -92,6 +92,7 @@ function main() {
     console.log(`     Region          : ${cfg.region}`);
     console.log(`     Shape           : VM.Standard.A1.Flex (${cfg.ocpus} OCPU / ${cfg.memoryGb} GB RAM)`);
     console.log(`     Storage split   : ${cfg.bootVolumeGb} GB boot + ${cfg.dataVolumeGb} GB /data = ${cfg.bootVolumeGb + cfg.dataVolumeGb} GB / 200 GB free`);
+    console.log(`     Bootstrap mode  : ${cfg.useCustomImage ? "custom-image (.qcow2 — requires PAYG/Trial quota)" : "nixos-anywhere (Always Free platform Ubuntu ARM64)"}`);
     console.log(`     Instance phase  : ${cfg.enableInstance ? "ENABLED (Phase 2)" : "FOUNDATION ONLY (Phase 1)"}`);
     console.log(`     Protect critical: ${cfg.protectCritical}`);
     console.log(`     Pulumi backend  : ${backendUrl.split("?")[0]}`);

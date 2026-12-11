@@ -2,6 +2,10 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  buildBootstrapCloudInitUserData,
+  selectBootstrapUbuntuImage,
+} from "../../infra/src/compute.ts";
+import {
   isValidIpv4Cidr,
   loadInfraConfig,
   normalizePemKey,
@@ -36,6 +40,14 @@ import {
   buildResticEnvContent,
   parseVaultBootstrapArgs,
 } from "../src/vault-bootstrap.ts";
+import {
+  assertSafeTargetHost,
+  buildNixosAnywhereCommand,
+  detectRunnerMode,
+  parseInstallArgs,
+  toWslPath,
+  validateUbuntuBootDiskOutput,
+} from "../src/vm-install-nixos.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..", "..");
 
@@ -58,6 +70,7 @@ describe("infra config guardrails", () => {
     expect(cfg.memoryGb).toBe(12);
     expect(cfg.bootVolumeGb).toBe(80);
     expect(cfg.dataVolumeGb).toBe(120);
+    expect(cfg.useCustomImage).toBe(false);
     expect(cfg.enableInstance).toBe(false);
     expect(cfg.keepCustomImage).toBe(true);
     expect(cfg.protectCritical).toBe(true);
@@ -65,11 +78,42 @@ describe("infra config guardrails", () => {
 
     const postLaunch = loadInfraConfig({
       ...BASE_ENV,
+      CLOUDTOP_USE_CUSTOM_IMAGE: "true",
       CLOUDTOP_ENABLE_INSTANCE: "true",
       CLOUDTOP_KEEP_CUSTOM_IMAGE: "false",
     });
+    expect(postLaunch.useCustomImage).toBe(true);
     expect(postLaunch.enableInstance).toBe(true);
     expect(postLaunch.keepCustomImage).toBe(false);
+  });
+
+  test("selects Always Free Ubuntu 24.04 Minimal ARM64 image and validates bootstrap SSH key", () => {
+    const selected = selectBootstrapUbuntuImage([
+      { id: "ocid1.image..gpu", displayName: "Canonical-Ubuntu-24.04-GPU-aarch64-2026.01" },
+      { id: "ocid1.image..std", displayName: "Canonical-Ubuntu-24.04-aarch64-2026.02" },
+      { id: "ocid1.image..min", displayName: "Canonical-Ubuntu-24.04-Minimal-aarch64-2026.02" },
+    ]);
+    expect(selected.id).toBe("ocid1.image..min");
+
+    const fallback = selectBootstrapUbuntuImage([
+      { id: "ocid1.image..oke", displayName: "Canonical-Ubuntu-24.04-OKE-aarch64" },
+      { id: "ocid1.image..std22", displayName: "Canonical-Ubuntu-22.04-aarch64-2026.01" },
+    ]);
+    expect(fallback.id).toBe("ocid1.image..std22");
+
+    expect(() => selectBootstrapUbuntuImage([])).toThrow(/No official Canonical Ubuntu ARM64/);
+
+    const userDataB64 = buildBootstrapCloudInitUserData("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest ephemeral");
+    const decoded = Buffer.from(userDataB64, "base64").toString("utf8");
+    expect(decoded).toContain("#cloud-config");
+    expect(decoded).toContain('"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest ephemeral"');
+
+    expect(() =>
+      loadInfraConfig({
+        ...BASE_ENV,
+        CLOUDTOP_BOOTSTRAP_SSH_PUBLIC_KEY: "-----BEGIN OPENSSH PRIVATE KEY-----",
+      }),
+    ).toThrow(/OpenSSH public key/);
   });
 
   test("rejects combined block storage over 200 GB Always Free limit", () => {
@@ -451,6 +495,92 @@ describe("setup, vault bootstrap & ssh config automation helpers", () => {
     expect(updated.match(/^Host cloudtop$/gm)?.length).toBe(1);
     expect(updated.match(/>>> my-cloudtop managed block >>>/g)?.length).toBe(1);
   });
+
+  test("vm:install-nixos parses flags, picks runners, formats commands safely, and guards /data", () => {
+    expect(parseInstallArgs(["--ip", "129.159.1.2", "--runner", "docker", "--ci", "--dry-run"])).toEqual({
+      ip: "129.159.1.2",
+      user: "ubuntu",
+      identityFile: "~/.ssh/id_ed25519",
+      flake: "./nixos#cloudtop",
+      runner: "docker",
+      buildOn: "remote",
+      ci: true,
+      dryRun: true,
+      waitSeconds: 120,
+    });
+    expect(() => parseInstallArgs(["--runner", "ansible"])).toThrow(/Invalid --runner/);
+    expect(() => assertSafeTargetHost("129.159.1.2; rm -rf /", "ubuntu")).toThrow(/Invalid target IP/);
+    expect(() => assertSafeTargetHost("129.159.1.2", "ubuntu;id")).toThrow(/Invalid SSH user/);
+
+    expect(toWslPath("D:\\repositories\\my-cloudtop")).toBe("/mnt/d/repositories/my-cloudtop");
+
+    expect(
+      detectRunnerMode("auto", { isWindows: true, hasNix: false, hasWsl: true, wslHasNix: true, hasDocker: true }),
+    ).toBe("wsl");
+    expect(
+      detectRunnerMode("auto", { isWindows: true, hasNix: false, hasWsl: true, wslHasNix: false, hasDocker: true }),
+    ).toBe("docker");
+    expect(() =>
+      detectRunnerMode("auto", { isWindows: true, hasNix: false, hasWsl: false, wslHasNix: false, hasDocker: false }),
+    ).toThrow(/No supported nixos-anywhere runner/);
+
+    const nixCmd = buildNixosAnywhereCommand({
+      runner: "nix",
+      repoRoot: "/repo",
+      flake: "./nixos#cloudtop",
+      buildOn: "remote",
+      identityFile: "/tmp/id_ed25519",
+      user: "ubuntu",
+      ip: "129.159.1.2",
+    });
+    expect(nixCmd.command).toBe("nix");
+    expect(nixCmd.args).toContain("./nixos#cloudtop");
+    expect(nixCmd.args).toContain("--build-on");
+    expect(nixCmd.args).toContain("remote");
+    expect(nixCmd.args).toContain("IdentitiesOnly=yes");
+    expect(nixCmd.args).toContain("ubuntu@129.159.1.2");
+    expect(nixCmd.args.join(" ")).not.toContain("StrictHostKeyChecking=accept-new");
+    expect(nixCmd.args.join(" ")).not.toContain("UserKnownHostsFile=");
+
+    const wslCmd = buildNixosAnywhereCommand({
+      runner: "wsl",
+      repoRoot: "D:\\repositories\\my-cloudtop",
+      flake: "./nixos#cloudtop",
+      buildOn: "remote",
+      identityFile: "C:\\Users\\test\\.ssh\\id_ed25519",
+      user: "ubuntu",
+      ip: "129.159.1.2",
+    });
+    expect(wslCmd.command).toBe("wsl");
+    expect(wslCmd.args.join(" ")).toContain("IdentitiesOnly=yes");
+    expect(wslCmd.args.join(" ")).not.toContain("StrictHostKeyChecking=accept-new");
+
+    const dockerCmd = buildNixosAnywhereCommand({
+      runner: "docker",
+      repoRoot: "/repo",
+      flake: "./nixos#cloudtop",
+      buildOn: "remote",
+      identityFile: "/tmp/id_ed25519",
+      user: "ubuntu",
+      ip: "129.159.1.2",
+    });
+    expect(dockerCmd.command).toBe("docker");
+    expect(dockerCmd.args).toContain("nixos/nix:latest");
+    expect(dockerCmd.args).toContain("ubuntu@129.159.1.2");
+    expect(dockerCmd.args.join(" ")).toContain("IdentitiesOnly=yes");
+    expect(dockerCmd.args.join(" ")).not.toContain("StrictHostKeyChecking=accept-new");
+
+    expect(validateUbuntuBootDiskOutput("STATUS=ALREADY_NIXOS\n").action).toBe("skip");
+    expect(
+      validateUbuntuBootDiskOutput("STATUS=READY\nBOOT_DISK=sda\nSDA_HAS_DATA_LABEL=no\n").action,
+    ).toBe("install");
+    expect(() =>
+      validateUbuntuBootDiskOutput("STATUS=READY\nBOOT_DISK=sdb\nSDA_HAS_DATA_LABEL=no\n"),
+    ).toThrow(/expected Ubuntu root disk to be "sda"/);
+    expect(() =>
+      validateUbuntuBootDiskOutput("STATUS=READY\nBOOT_DISK=sda\nSDA_HAS_DATA_LABEL=yes\n"),
+    ).toThrow(/cloudtop-data/);
+  });
 });
 
 describe("allowlist-first .gitignore safety", () => {
@@ -503,6 +633,7 @@ describe("allowlist-first .gitignore safety", () => {
       "infra/index.ts",
       "infra/Pulumi.yaml",
       "nixos/flake.nix",
+      "nixos/modules/disko-oci.nix",
       "nixos/modules/hardware-oci.nix",
       "nixos/modules/dev-toolchains.nix",
       "scripts/src/doctor.ts",
@@ -511,6 +642,7 @@ describe("allowlist-first .gitignore safety", () => {
       "scripts/src/sops-env.ts",
       "scripts/src/vault-bootstrap.ts",
       "scripts/src/ssh-config.ts",
+      "scripts/src/vm-install-nixos.ts",
       ".github/workflows/infra.yml",
       ".github/workflows/bootstrap-deploy.yml",
       ".github/workflows/retry-launch-vm.yml",
@@ -579,6 +711,19 @@ describe("security hardening & supply-chain guardrails", () => {
 
     const computeTs = readRepoFile("infra/src/compute.ts");
     expect(computeTs).toContain("pulumi.secret(config.sshPublicKey)");
+    expect(computeTs).toContain('ignoreChanges: ["sourceDetails.sourceId", "metadata.user_data"]');
+
+    const diskoNix = readRepoFile("nixos/modules/disko-oci.nix");
+    expect(diskoNix).toContain("disko.enableConfig = false;");
+    expect(diskoNix).toContain('device = lib.mkDefault "/dev/sda";');
+    expect(diskoNix).toContain('"-n" "ESP"');
+    expect(diskoNix).toContain('"-L" "nixos"');
+    expect(diskoNix).not.toContain("/dev/sdb");
+    expect(diskoNix).not.toContain("cloudtop-data");
+
+    const buildImageWf = readRepoFile(".github/workflows/build-nixos-image.yml");
+    expect(buildImageWf).toContain("workflow_dispatch:");
+    expect(buildImageWf).not.toMatch(/^\s*push:\s*$/m);
   });
 
   test("enforces SHA-pinned GitHub Actions, fork-PR isolation, production environment, and zero unsafe interpolations", () => {
@@ -589,6 +734,8 @@ describe("security hardening & supply-chain guardrails", () => {
     const bootstrapWf = readRepoFile(".github/workflows/bootstrap-deploy.yml");
     expect(bootstrapWf).toContain("github.event.repository.private");
     expect(bootstrapWf).toContain("environment: production");
+    expect(bootstrapWf).toContain("inputs.use_custom_image && !inputs.skip_image_build");
+    expect(bootstrapWf).toContain("Wipe ephemeral bootstrap SSH keypair");
 
     const infraWf = readRepoFile(".github/workflows/infra.yml");
     expect(infraWf).toContain("github.event.pull_request.head.repo.full_name == github.repository");

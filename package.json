@@ -26,6 +26,7 @@
     "vault:bootstrap": "bun run scripts/src/vault-bootstrap.ts",
     "vault:sync": "bun run scripts/src/oci-vault-sync.ts",
     "ssh:config": "bun run scripts/src/ssh-config.ts",
+    "vm:install-nixos": "bun run scripts/src/vm-install-nixos.ts",
     "mcp:oci": "oci-mcp-server",
     "typecheck": "tsc --noEmit",
     "test": "bun test"

@@ -16,6 +16,61 @@ export interface ComputeResources {
 const DATA_VOLUME_DEVICE_PATH = "/dev/oracleoci/oraclevdb";
 const AMPERE_SHAPE = "VM.Standard.A1.Flex";
 
+export interface PlatformImageCandidate {
+  id: string;
+  displayName?: string | null;
+  operatingSystem?: string | null;
+  operatingSystemVersion?: string | null;
+}
+
+/**
+ * Selects the best Always Free OCI Canonical Ubuntu ARM64 bootstrap image for `nixos-anywhere`.
+ * Prefers Ubuntu 24.04 Minimal -> 24.04 -> 22.04 Minimal -> 22.04 while excluding GPU/OKE images.
+ */
+export function selectBootstrapUbuntuImage(
+  images: readonly PlatformImageCandidate[],
+): PlatformImageCandidate {
+  const clean = images.filter((img) => {
+    const name = (img.displayName ?? "").toLowerCase();
+    return Boolean(img.id) && !name.includes("gpu") && !name.includes("oke");
+  });
+
+  const matchers: Array<(img: PlatformImageCandidate) => boolean> = [
+    (img) => /24\.04/.test(img.displayName ?? "") && /minimal/i.test(img.displayName ?? ""),
+    (img) => /24\.04/.test(img.displayName ?? "") || /24\.04/.test(img.operatingSystemVersion ?? ""),
+    (img) => /22\.04/.test(img.displayName ?? "") && /minimal/i.test(img.displayName ?? ""),
+    (img) => /22\.04/.test(img.displayName ?? "") || /22\.04/.test(img.operatingSystemVersion ?? ""),
+    () => true,
+  ];
+
+  for (const match of matchers) {
+    const found = clean.find(match);
+    if (found) return found;
+  }
+
+  throw new Error(
+    `No official Canonical Ubuntu ARM64 platform image found for ${AMPERE_SHAPE}. Check OCI compartment/region permissions.`,
+  );
+}
+
+/**
+ * Builds base64-encoded cloud-init user_data injecting an ephemeral SSH public key ONLY for
+ * the initial throwaway Ubuntu bootstrap OS (never read by NixOS `cloudtop-import-ssh-keys`).
+ */
+export function buildBootstrapCloudInitUserData(bootstrapSshPublicKey: string): string {
+  const trimmed = bootstrapSshPublicKey.trim();
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) {
+    throw new Error("CLOUDTOP_BOOTSTRAP_SSH_PUBLIC_KEY must be a single-line OpenSSH public key.");
+  }
+  const cloudConfig = [
+    "#cloud-config",
+    "ssh_authorized_keys:",
+    `  - ${JSON.stringify(trimmed)}`,
+    "",
+  ].join("\n");
+  return Buffer.from(cloudConfig, "utf8").toString("base64");
+}
+
 export function createCompute(
   config: InfraConfig,
   provider: oci.Provider,
@@ -61,105 +116,125 @@ export function createCompute(
     };
   }
 
-  // Import the custom NixOS ARM64 UEFI .qcow2 built by .github/workflows/build-nixos-image.yml.
-  // Once the VM has launched, set CLOUDTOP_KEEP_CUSTOM_IMAGE=false to delete the custom image
-  // (3 GB billed after Free Trial) without touching the running VM or its 80 GB boot volume.
+  // Bootstrap image selection:
+  // - Default (`CLOUDTOP_USE_CUSTOM_IMAGE=false`): Always Free OCI platform Ubuntu 24.04 ARM64
+  //   converted declaratively into NixOS via `nixos-anywhere` (zero custom-image quota needed).
+  // - Opt-in (`CLOUDTOP_USE_CUSTOM_IMAGE=true`): Import the custom NixOS ARM64 UEFI .qcow2 built
+  //   by `.github/workflows/build-nixos-image.yml` (set `CLOUDTOP_KEEP_CUSTOM_IMAGE=false` post-launch
+  //   to delete the 3 GB custom image without touching the running VM or its 80 GB boot volume).
   let nixosImage: oci.core.Image | undefined;
   let ampereShapeCompat: oci.core.ShapeManagement | undefined;
+  let sourceImageId: pulumi.Input<string>;
 
-  if (config.keepCustomImage) {
-    nixosImage = new oci.core.Image(
-      "cloudtop-nixos-image",
-      {
-        compartmentId: config.compartmentOcid,
-        displayName: `${config.namePrefix}-nixos-aarch64`,
-        launchMode: "PARAVIRTUALIZED",
-        imageSourceDetails: {
-          sourceType: "objectStorageTuple",
-          namespaceName: config.namespace,
-          bucketName: security.assetsBucket.name,
-          objectName: config.nixosImageObject,
-          sourceImageType: "QCOW2",
-          operatingSystem: "Custom",
-          operatingSystemVersion: "NixOS-aarch64",
+  if (config.useCustomImage) {
+    if (config.keepCustomImage) {
+      nixosImage = new oci.core.Image(
+        "cloudtop-nixos-image",
+        {
+          compartmentId: config.compartmentOcid,
+          displayName: `${config.namePrefix}-nixos-aarch64`,
+          launchMode: "PARAVIRTUALIZED",
+          imageSourceDetails: {
+            sourceType: "objectStorageTuple",
+            namespaceName: config.namespace,
+            bucketName: security.assetsBucket.name,
+            objectName: config.nixosImageObject,
+            sourceImageType: "QCOW2",
+            operatingSystem: "Custom",
+            operatingSystemVersion: "NixOS-aarch64",
+          },
+          freeformTags: tags,
         },
-        freeformTags: tags,
-      },
-      { provider },
-    );
-
-    // Lookup OCI's global image capability schema so we can declare UEFI_64 firmware for ARM64 A1.Flex
-    const globalSchemas = oci.core.getComputeGlobalImageCapabilitySchemasOutput(
-      {},
-      { provider },
-    );
-
-    const globalSchemaId = globalSchemas.apply((s) => {
-      const first = s.computeGlobalImageCapabilitySchemas[0];
-      if (!first) {
-        throw new Error("Unable to locate OCI Compute Global Image Capability Schema");
-      }
-      return first.id;
-    });
-
-    const globalSchemaVersions = globalSchemaId.apply((schemaId) =>
-      oci.core.getComputeGlobalImageCapabilitySchemasVersions(
-        { computeGlobalImageCapabilitySchemaId: schemaId },
         { provider },
-      ),
-    );
+      );
 
-    const latestSchemaVersionName = globalSchemaVersions.apply((v) => {
-      const first = v.computeGlobalImageCapabilitySchemaVersions[0];
-      if (!first) {
-        throw new Error("Unable to locate OCI Compute Global Image Capability Schema version");
-      }
-      return first.name;
-    });
+      // Lookup OCI's global image capability schema so we can declare UEFI_64 firmware for ARM64 A1.Flex
+      const globalSchemas = oci.core.getComputeGlobalImageCapabilitySchemasOutput(
+        {},
+        { provider },
+      );
 
-    // Explicitly mark the custom NixOS image as UEFI_64 + PARAVIRTUALIZED (required for ARM64 A1.Flex)
-    const imageCapabilities = new oci.core.ComputeImageCapabilitySchema(
-      "cloudtop-nixos-image-capabilities",
+      const globalSchemaId = globalSchemas.apply((s) => {
+        const first = s.computeGlobalImageCapabilitySchemas[0];
+        if (!first) {
+          throw new Error("Unable to locate OCI Compute Global Image Capability Schema");
+        }
+        return first.id;
+      });
+
+      const globalSchemaVersions = globalSchemaId.apply((schemaId) =>
+        oci.core.getComputeGlobalImageCapabilitySchemasVersions(
+          { computeGlobalImageCapabilitySchemaId: schemaId },
+          { provider },
+        ),
+      );
+
+      const latestSchemaVersionName = globalSchemaVersions.apply((v) => {
+        const first = v.computeGlobalImageCapabilitySchemaVersions[0];
+        if (!first) {
+          throw new Error("Unable to locate OCI Compute Global Image Capability Schema version");
+        }
+        return first.name;
+      });
+
+      // Explicitly mark the custom NixOS image as UEFI_64 + PARAVIRTUALIZED (required for ARM64 A1.Flex)
+      const imageCapabilities = new oci.core.ComputeImageCapabilitySchema(
+        "cloudtop-nixos-image-capabilities",
+        {
+          compartmentId: config.compartmentOcid,
+          computeGlobalImageCapabilitySchemaVersionName: latestSchemaVersionName,
+          imageId: nixosImage.id,
+          displayName: `${config.namePrefix}-nixos-uefi-caps`,
+          schemaData: {
+            "Compute.Firmware": JSON.stringify({
+              descriptorType: "enumstring",
+              source: "IMAGE",
+              defaultValue: "UEFI_64",
+              values: ["UEFI_64"],
+            }),
+            "Compute.LaunchMode": JSON.stringify({
+              descriptorType: "enumstring",
+              source: "IMAGE",
+              defaultValue: "PARAVIRTUALIZED",
+              values: ["PARAVIRTUALIZED"],
+            }),
+            "Storage.ParavirtualizedAttachmentVersion": JSON.stringify({
+              descriptorType: "enumstring",
+              source: "IMAGE",
+              defaultValue: "2",
+              values: ["2"],
+            }),
+          },
+          freeformTags: tags,
+        },
+        { provider },
+      );
+
+      // Register VM.Standard.A1.Flex as a compatible shape for this custom NixOS image
+      ampereShapeCompat = new oci.core.ShapeManagement(
+        "cloudtop-nixos-shape-a1",
+        {
+          compartmentId: config.compartmentOcid,
+          imageId: nixosImage.id,
+          shapeName: AMPERE_SHAPE,
+        },
+        { provider, dependsOn: [imageCapabilities] },
+      );
+    }
+    sourceImageId = nixosImage ? nixosImage.id : "retained-existing-boot-volume";
+  } else {
+    const platformImages = oci.core.getImagesOutput(
       {
         compartmentId: config.compartmentOcid,
-        computeGlobalImageCapabilitySchemaVersionName: latestSchemaVersionName,
-        imageId: nixosImage.id,
-        displayName: `${config.namePrefix}-nixos-uefi-caps`,
-        schemaData: {
-          "Compute.Firmware": JSON.stringify({
-            descriptorType: "enumstring",
-            source: "IMAGE",
-            defaultValue: "UEFI_64",
-            values: ["UEFI_64"],
-          }),
-          "Compute.LaunchMode": JSON.stringify({
-            descriptorType: "enumstring",
-            source: "IMAGE",
-            defaultValue: "PARAVIRTUALIZED",
-            values: ["PARAVIRTUALIZED"],
-          }),
-          "Storage.ParavirtualizedAttachmentVersion": JSON.stringify({
-            descriptorType: "enumstring",
-            source: "IMAGE",
-            defaultValue: "2",
-            values: ["2"],
-          }),
-        },
-        freeformTags: tags,
+        operatingSystem: "Canonical Ubuntu",
+        shape: AMPERE_SHAPE,
+        sortBy: "TIMECREATED",
+        sortOrder: "DESC",
+        state: "AVAILABLE",
       },
       { provider },
     );
-
-    // Register VM.Standard.A1.Flex as a compatible shape for this custom NixOS image
-    ampereShapeCompat = new oci.core.ShapeManagement(
-      "cloudtop-nixos-shape-a1",
-      {
-        compartmentId: config.compartmentOcid,
-        imageId: nixosImage.id,
-        shapeName: AMPERE_SHAPE,
-      },
-      { provider, dependsOn: [imageCapabilities] },
-    );
+    sourceImageId = platformImages.apply((res) => selectBootstrapUbuntuImage(res.images).id);
   }
 
   // Non-secret runtime wiring passed via OCI Instance Metadata (http://169.254.169.254/opc/v2/instance/metadata/)
@@ -182,7 +257,7 @@ export function createCompute(
       },
       sourceDetails: {
         sourceType: "image",
-        sourceId: nixosImage ? nixosImage.id : "retained-existing-boot-volume",
+        sourceId: sourceImageId,
         bootVolumeSizeInGbs: String(config.bootVolumeGb),
       },
       createVnicDetails: {
@@ -197,6 +272,13 @@ export function createCompute(
       // so public GitHub Actions preview/apply logs never reveal personal identifiers.
       metadata: {
         ssh_authorized_keys: pulumi.secret(config.sshPublicKey),
+        ...(!config.useCustomImage && config.bootstrapSshPublicKey
+          ? {
+              user_data: pulumi.secret(
+                buildBootstrapCloudInitUserData(config.bootstrapSshPublicKey),
+              ),
+            }
+          : {}),
         cloudtop_github_repo: config.githubRepo,
         cloudtop_github_branch: config.githubBranch,
         cloudtop_region: pulumi.secret(config.region),
@@ -217,8 +299,8 @@ export function createCompute(
       provider,
       protect: config.protectCritical,
       dependsOn: instanceDependsOn,
-      // Prevent accidental VM replacement when removing the bootstrap custom image or rolling it
-      ignoreChanges: ["sourceDetails.sourceId"],
+      // Prevent accidental VM replacement when rolling platform/custom images or clearing ephemeral cloud-init user_data
+      ignoreChanges: ["sourceDetails.sourceId", "metadata.user_data"],
     },
   );
 

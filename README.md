@@ -10,7 +10,7 @@ Declarative **Oracle Cloud Infrastructure (OCI)** Always Free **NixOS ARM64 (`aa
 | :--- | :--- | :--- |
 | **Compute & IP** | `VM.Standard.A1.Flex` (default 2 OCPU / 12 GB RAM, up to 4 / 24) + **Free Reserved Public IP** | Always Free Ampere ARM64 (upgrade to PAYG later if Free Tier capacity is full; stays $0/mo within Always Free limits) |
 | **Storage (200 GB Free)** | 80 GB boot volume + **120 GB protected `/data` volume** | Repos, Docker layers, Komodo data, `~/.t3`, and `~/.gemini` live on `/data` so OS rebuilds never lose state |
-| **OS & Toolchains** | **NixOS 26.11 (`aarch64-linux`)** + `nixpkgs-unstable` toolchains | Custom UEFI `.qcow2` built on GitHub Actions (`ubuntu-24.04-arm`), imported via Pulumi `oci.core.Image`; includes newest **Java, Kotlin (+ JetBrains `kotlin-toolchain`), Rust, Bun, Node 24, Python (+ `uv`), `t3`, and `agy`** |
+| **OS & Toolchains** | **NixOS 26.11 (`aarch64-linux`)** + `nixpkgs-unstable` toolchains | Installed directly via **`nixos-anywhere` + `disko`** on Always Free OCI Ubuntu ARM64 (zero custom-image quota needed; optional legacy `.qcow2` custom image via `CLOUDTOP_USE_CUSTOM_IMAGE=true`); includes newest **Java, Kotlin (+ JetBrains `kotlin-toolchain`), Rust, Bun, Node 24, Python (+ `uv`), `t3`, and `agy`** |
 | **IaC & State** | **Pulumi (`runtime: bun`, TypeScript)** | Self-managed state in Always Free OCI Object Storage (zero Pulumi Cloud account); `protect: true` on VM, `/data` volume, Vault, and Reserved IP |
 | **Repo Secrets** | **`sops` + `age`** (`config/oci.enc.env`) | Encrypted in Git; decrypted strictly in memory locally & in CI using a **single GitHub Secret (`SOPS_AGE_KEY`)** |
 | **VM Secrets** | **OCI Standard Default Vault (`SOFTWARE` key)** | **$0/mo Always Free**; fetched into RAM-only `/run/cloudtop-secrets/` via **Instance Principal** (zero static OCI keys or `age` keys on VM disk) |
@@ -24,12 +24,12 @@ Declarative **Oracle Cloud Infrastructure (OCI)** Always Free **NixOS ARM64 (`aa
 
 ## How to Create and Deploy This Server (Automated Walkthrough)
 
-> **OCI Account Prerequisite (PAYG or Active Free Trial for Custom Image Import):**
-> Launching the VM from the custom NixOS ARM64 `.qcow2` image requires a non-zero OCI `custom-image-count` quota — which is available on **Pay-As-You-Go (PAYG)** accounts or during a new account's **30-day Free Trial**. Expired non-PAYG Always Free accounts have `custom-image-count = 0` and will fail Phase 2 image import (`400-QuotaExceeded`) unless upgraded to PAYG.
+> **Works on 100% Free Tier Accounts by Default (`nixos-anywhere`):**
+> By default (`CLOUDTOP_USE_CUSTOM_IMAGE=false`), `my-cloudtop` launches an official Always Free OCI **Canonical Ubuntu 24.04 ARM64** platform image and automatically converts the boot disk into declarative NixOS (`#cloudtop`) via **`nixos-anywhere` + `disko`** (never touching the 120 GB `/data` volume) — requiring **zero** `custom-image-count` quota and **zero** PAYG upgrade.
 >
-> Staying within Always Free limits on PAYG costs **$0/mo** (and also unlocks priority Ampere A1.Flex capacity and disables 7-day idle reclamation). Once the VM is launched, set **`CLOUDTOP_KEEP_CUSTOM_IMAGE=false`** to delete the ~3 GB imported custom image cleanly without touching the running VM, keeping **100%** of your live OCI resources strictly Always Free ($0/mo).
+> If you prefer the optional custom NixOS `.qcow2` image build/import flow, enable **`CLOUDTOP_USE_CUSTOM_IMAGE=true`** (or check `use_custom_image` when dispatching `bootstrap-deploy.yml`). Note that OCI custom image import requires a non-zero `custom-image-count` quota (available on **Pay-As-You-Go (PAYG)** accounts or during a **30-day Free Trial**); on PAYG, staying within Always Free limits still costs **$0/mo** (and unlocks priority A1 capacity and disables 7-day idle reclamation), and setting `CLOUDTOP_KEEP_CUSTOM_IMAGE=false` post-launch deletes the ~3 GB custom image cleanly.
 
-Only **one** manual step is required in the Oracle Cloud Console (creating your initial API Key). Everything else — compartment, Customer Secret Key, Object Storage state bucket, SSH key, `sops` + `age` encryption, GitHub repo + secrets, Phase 1 → NixOS image build → Phase 2 VM launch, OCI Vault secrets, and `~/.ssh/config` aliases — is automated.
+Only **one** manual step is required in the Oracle Cloud Console (creating your initial API Key). Everything else — compartment, Customer Secret Key, Object Storage state bucket, SSH key, `sops` + `age` encryption, GitHub repo + secrets, Phase 1 foundation → Phase 2 VM launch + `nixos-anywhere` install, OCI Vault secrets, and `~/.ssh/config` aliases — is automated.
 
 ### Step 1 — Create Your Initial OCI API Key (One-Time in OCI Console)
 
@@ -90,12 +90,14 @@ Then run the chained all-in-one workflow in GitHub:
   gh workflow run bootstrap-deploy.yml
   ```
 
-This single workflow runs three chained jobs automatically:
+This single workflow automates deployment end-to-end:
 1. **Phase 1:** Provisions VCN, NSG, Standard Default Vault (`SOFTWARE` key, $0/mo), Instance Principal IAM, `my-cloudtop-assets` bucket, and protected 120 GB `/data` Block Volume.
-2. **Phase 1.5 (`ubuntu-24.04-arm`):** Builds the NixOS ARM64 UEFI `.qcow2` image and uploads it to `my-cloudtop-assets/images/nixos-cloudtop-aarch64.qcow2`.
-3. **Phase 2:** Imports the NixOS custom image, launches your **2 OCPU / 12 GB RAM / 80 GB boot** Ampere VM + 120 GB `/data` volume, attaches a **free static Reserved Public IP**, and prints your `publicIp`, `vaultId`, and `masterKeyId` in the workflow summary (on private repos).
+2. **Phase 1.5 (Opt-In Only — skipped by default):** Only runs if you check `use_custom_image=true`; builds and uploads the legacy NixOS ARM64 UEFI `.qcow2` image.
+3. **Phase 2:** Launches your **2 OCPU / 12 GB RAM / 80 GB boot** Ampere VM + 120 GB `/data` volume + **free static Reserved Public IP**, generates a **one-time ephemeral SSH keypair** in runner memory (zero static SSH keys stored in GitHub!), and runs **`nixos-anywhere`** (`--flake ./nixos#cloudtop --build-on remote`) to convert the Ubuntu ARM64 boot disk into NixOS (leaving only your permanent `CLOUDTOP_SSH_PUBLIC_KEY` authorized via OCI Instance Metadata once NixOS boots).
 
-> **Free Tier capacity tip:** If Phase 2 hits *Out of host capacity*, the included **`Auto-Retry Cloudtop VM Launch (A1.Flex Capacity)`** workflow (`.github/workflows/retry-launch-vm.yml`) automatically checks capacity across all Availability Domains every 15 minutes and launches the VM the moment a slot opens (no-oping once live). Alternatively, upgrading your OCI account to **Pay-As-You-Go** keeps Always Free resources at **$0/mo** with priority A1 capacity and no 7-day idle reclamation.
+> **Restricted Home-IP SSH CIDR (`CLOUDTOP_SSH_ALLOWED_CIDR=YOUR.IP/32`):** If you locked port 22 strictly to your workstation IP, the GitHub runner cleanly skips the CI `nixos-anywhere` step — just run **`bun run vm:install-nixos`** from your workstation right after Phase 2 finishes (auto-discovers your Reserved Public IP and automatically uses native `nix`, Windows **WSL2**, or **Docker `nixos/nix`**).
+>
+> **Free Tier capacity tip:** If Phase 2 hits *Out of host capacity*, the included **`Auto-Retry Cloudtop VM Launch (A1.Flex Capacity)`** workflow (`.github/workflows/retry-launch-vm.yml`) probes capacity across all Availability Domains every 15 minutes, launches the VM the moment a slot opens, and automatically runs `nixos-anywhere` (no-oping once live). Alternatively, upgrading your OCI account to **Pay-As-You-Go** keeps Always Free resources at **$0/mo** with priority A1 capacity and no 7-day idle reclamation.
 
 ---
 
@@ -113,7 +115,7 @@ bun run vault:bootstrap
 bun run ssh:config
 ```
 
-*(Also set `CLOUDTOP_ENABLE_INSTANCE=true` and `CLOUDTOP_KEEP_CUSTOM_IMAGE=false` in your GitHub `production` Environment variables or `config/oci.enc.env` and apply `infra.yml` so future runs keep the VM enabled while deleting the ~3 GB custom image for strictly $0/mo Always Free operation!)*
+*(Also set `CLOUDTOP_ENABLE_INSTANCE=true` in your GitHub `production` Environment variables or `config/oci.enc.env` so future `infra.yml` runs keep the VM enabled. If you opted into `CLOUDTOP_USE_CUSTOM_IMAGE=true`, also set `CLOUDTOP_KEEP_CUSTOM_IMAGE=false` post-launch to delete the ~3 GB custom image for strictly $0/mo Always Free operation.)*
 
 ---
 

@@ -299,6 +299,7 @@ async function main() {
       CLOUDTOP_AD_INDEX: String(cap.adIndex),
       CLOUDTOP_OCPUS: "2",
       CLOUDTOP_MEMORY_GB: "12",
+      CLOUDTOP_USE_CUSTOM_IMAGE: "false",
       CLOUDTOP_NIXOS_IMAGE_OBJECT: "images/nixos-cloudtop-aarch64.qcow2",
       CLOUDTOP_ENABLE_INSTANCE: "false",
       CLOUDTOP_PROTECT_CRITICAL: "true",

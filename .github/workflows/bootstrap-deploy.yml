@@ -3,8 +3,16 @@ name: Bootstrap & Deploy Cloudtop (All-in-One)
 on:
   workflow_dispatch:
     inputs:
+      use_custom_image:
+        description: "Opt into legacy custom NixOS .qcow2 image build/import (requires PAYG/Trial custom-image quota)"
+        type: boolean
+        default: false
       skip_image_build:
-        description: "Skip rebuilding the NixOS .qcow2 image (reuse already uploaded image)"
+        description: "When use_custom_image=true, skip rebuilding the .qcow2 image (reuse already uploaded image)"
+        type: boolean
+        default: false
+      skip_nixos_install:
+        description: "When use_custom_image=false, skip automatic CI nixos-anywhere install (run `bun run vm:install-nixos` locally instead)"
         type: boolean
         default: false
       ad_index:
@@ -42,6 +50,7 @@ jobs:
       CLOUDTOP_SSH_PUBLIC_KEY: ${{ secrets.CLOUDTOP_SSH_PUBLIC_KEY }}
       CLOUDTOP_SSH_ALLOWED_CIDR: ${{ vars.CLOUDTOP_SSH_ALLOWED_CIDR }}
       CLOUDTOP_ASSETS_BUCKET: ${{ vars.CLOUDTOP_ASSETS_BUCKET }}
+      CLOUDTOP_USE_CUSTOM_IMAGE: ${{ inputs.use_custom_image }}
       CLOUDTOP_NIXOS_IMAGE_OBJECT: ${{ vars.CLOUDTOP_NIXOS_IMAGE_OBJECT }}
       CLOUDTOP_PROTECT_CRITICAL: ${{ vars.CLOUDTOP_PROTECT_CRITICAL }}
       CLOUDTOP_OCPUS: ${{ vars.CLOUDTOP_OCPUS }}
@@ -60,9 +69,9 @@ jobs:
         run: bun run infra:up -- --yes
 
   build-nixos-image:
-    name: Phase 1.5 — Build & Upload NixOS ARM64 UEFI Image
+    name: Phase 1.5 — Build & Upload NixOS ARM64 UEFI Image (Opt-In)
     needs: [phase1-foundation]
-    if: ${{ !inputs.skip_image_build }}
+    if: ${{ inputs.use_custom_image && !inputs.skip_image_build }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     environment: production
@@ -81,11 +90,11 @@ jobs:
       - uses: ./.github/actions/build-upload-nixos-image
 
   phase2-launch-vm:
-    name: Phase 2 — Import NixOS Image & Launch Ampere ARM Cloudtop VM
+    name: Phase 2 — Launch Ampere ARM Cloudtop VM & Install NixOS
     needs: [phase1-foundation, build-nixos-image]
     if: always() && needs.phase1-foundation.result == 'success' && (needs.build-nixos-image.result == 'success' || needs.build-nixos-image.result == 'skipped')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     environment: production
     env:
       SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
@@ -104,6 +113,7 @@ jobs:
       CLOUDTOP_SSH_PUBLIC_KEY: ${{ secrets.CLOUDTOP_SSH_PUBLIC_KEY }}
       CLOUDTOP_SSH_ALLOWED_CIDR: ${{ vars.CLOUDTOP_SSH_ALLOWED_CIDR }}
       CLOUDTOP_ASSETS_BUCKET: ${{ vars.CLOUDTOP_ASSETS_BUCKET }}
+      CLOUDTOP_USE_CUSTOM_IMAGE: ${{ inputs.use_custom_image }}
       CLOUDTOP_NIXOS_IMAGE_OBJECT: ${{ vars.CLOUDTOP_NIXOS_IMAGE_OBJECT }}
       CLOUDTOP_PROTECT_CRITICAL: ${{ vars.CLOUDTOP_PROTECT_CRITICAL }}
       CLOUDTOP_OCPUS: ${{ vars.CLOUDTOP_OCPUS }}
@@ -116,10 +126,33 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-pulumi-sops
 
+      - name: Generate ephemeral per-run SSH keypair (nixos-anywhere bootstrap only)
+        if: ${{ !inputs.use_custom_image && !inputs.skip_nixos_install }}
+        run: |
+          set -euo pipefail
+          KEY_PATH="${RUNNER_TEMP}/bootstrap_ed25519"
+          rm -f "$KEY_PATH" "${KEY_PATH}.pub"
+          ssh-keygen -t ed25519 -N "" -C "ephemeral-bootstrap" -f "$KEY_PATH" >/dev/null
+          chmod 600 "$KEY_PATH"
+          PUB_KEY=$(cat "${KEY_PATH}.pub")
+          echo "CLOUDTOP_BOOTSTRAP_SSH_PUBLIC_KEY=${PUB_KEY}" >> "$GITHUB_ENV"
+
       - name: Launch Cloudtop VM & Reserved Public IP (CLOUDTOP_ENABLE_INSTANCE=true)
         env:
           CLOUDTOP_ENABLE_INSTANCE: "true"
         run: bun run infra:up -- --yes
+
+      - name: Install Nix for nixos-anywhere
+        if: ${{ !inputs.use_custom_image && !inputs.skip_nixos_install }}
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+      - name: Convert Ubuntu ARM64 VM to NixOS (#cloudtop) via nixos-anywhere
+        if: ${{ !inputs.use_custom_image && !inputs.skip_nixos_install }}
+        run: bun run vm:install-nixos -- --ci --identity-file "${RUNNER_TEMP}/bootstrap_ed25519"
+
+      - name: Wipe ephemeral bootstrap SSH keypair
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/bootstrap_ed25519" "${RUNNER_TEMP}/bootstrap_ed25519.pub"
 
       - name: Publish outputs to GitHub Step Summary
         env:
@@ -133,6 +166,8 @@ jobs:
               echo ""
               echo "### Next local commands (auto-read from private OCI state)"
               echo '```powershell'
+              echo "# If CI skipped nixos-anywhere (e.g. restricted home-IP SSH CIDR or skip_nixos_install=true):"
+              echo "bun run vm:install-nixos"
               echo "bun run vault:bootstrap"
               echo "bun run ssh:config"
               echo "ssh cloudtop"
@@ -154,6 +189,8 @@ jobs:
             echo ""
             echo "### Next local commands"
             echo '```powershell'
+            echo "# If CI skipped nixos-anywhere (e.g. restricted home-IP SSH CIDR or skip_nixos_install=true):"
+            echo "bun run vm:install-nixos -- --ip ${PUBLIC_IP}"
             echo "bun run vault:bootstrap -- --vault-id ${VAULT_ID} --key-id ${KEY_ID}"
             echo "bun run ssh:config -- --ip ${PUBLIC_IP}"
             echo "ssh cloudtop"

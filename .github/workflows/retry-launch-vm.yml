@@ -27,7 +27,7 @@ jobs:
   retry-launch:
     name: Probe A1.Flex Capacity & Launch VM When Available
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     environment: production
     env:
       SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
@@ -46,6 +46,7 @@ jobs:
       CLOUDTOP_SSH_PUBLIC_KEY: ${{ secrets.CLOUDTOP_SSH_PUBLIC_KEY }}
       CLOUDTOP_SSH_ALLOWED_CIDR: ${{ vars.CLOUDTOP_SSH_ALLOWED_CIDR }}
       CLOUDTOP_ASSETS_BUCKET: ${{ vars.CLOUDTOP_ASSETS_BUCKET }}
+      CLOUDTOP_USE_CUSTOM_IMAGE: ${{ vars.CLOUDTOP_USE_CUSTOM_IMAGE }}
       CLOUDTOP_NIXOS_IMAGE_OBJECT: ${{ vars.CLOUDTOP_NIXOS_IMAGE_OBJECT }}
       CLOUDTOP_PROTECT_CRITICAL: ${{ vars.CLOUDTOP_PROTECT_CRITICAL }}
       CLOUDTOP_GITHUB_REPO: ${{ vars.CLOUDTOP_GITHUB_REPO }}
@@ -89,12 +90,35 @@ jobs:
         if: steps.probe.outputs.already_running != 'true' && steps.probe.outputs.ad_changed == 'true'
         run: bun run scripts/src/pulumi-runner.ts unprotect-data-volume
 
+      - name: Generate ephemeral per-run SSH keypair (nixos-anywhere bootstrap only)
+        if: steps.probe.outputs.already_running != 'true' && (steps.probe.outputs.should_launch == 'true' || inputs.force_launch == true) && vars.CLOUDTOP_USE_CUSTOM_IMAGE != 'true'
+        run: |
+          set -euo pipefail
+          KEY_PATH="${RUNNER_TEMP}/bootstrap_ed25519"
+          rm -f "$KEY_PATH" "${KEY_PATH}.pub"
+          ssh-keygen -t ed25519 -N "" -C "ephemeral-bootstrap" -f "$KEY_PATH" >/dev/null
+          chmod 600 "$KEY_PATH"
+          PUB_KEY=$(cat "${KEY_PATH}.pub")
+          echo "CLOUDTOP_BOOTSTRAP_SSH_PUBLIC_KEY=${PUB_KEY}" >> "$GITHUB_ENV"
+
       - name: Launch Cloudtop VM & Reserved Public IP (Phase 2)
         if: steps.probe.outputs.already_running != 'true' && (steps.probe.outputs.should_launch == 'true' || inputs.force_launch == true)
         env:
           CLOUDTOP_ENABLE_INSTANCE: "true"
           CLOUDTOP_AD_INDEX: ${{ steps.probe.outputs.available_ad_index || inputs.ad_index || vars.CLOUDTOP_AD_INDEX }}
         run: bun run infra:up -- --yes
+
+      - name: Install Nix for nixos-anywhere
+        if: steps.probe.outputs.already_running != 'true' && (steps.probe.outputs.should_launch == 'true' || inputs.force_launch == true) && vars.CLOUDTOP_USE_CUSTOM_IMAGE != 'true'
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+      - name: Convert Ubuntu ARM64 VM to NixOS (#cloudtop) via nixos-anywhere
+        if: steps.probe.outputs.already_running != 'true' && (steps.probe.outputs.should_launch == 'true' || inputs.force_launch == true) && vars.CLOUDTOP_USE_CUSTOM_IMAGE != 'true'
+        run: bun run vm:install-nixos -- --ci --identity-file "${RUNNER_TEMP}/bootstrap_ed25519"
+
+      - name: Wipe ephemeral bootstrap SSH keypair
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/bootstrap_ed25519" "${RUNNER_TEMP}/bootstrap_ed25519.pub"
 
       - name: Post-launch reminder in Step Summary
         if: steps.probe.outputs.already_running != 'true' && (steps.probe.outputs.should_launch == 'true' || inputs.force_launch == true)
@@ -108,6 +132,8 @@ jobs:
             echo ""
             echo "### Next local steps"
             echo '```powershell'
+            echo "# If CI skipped nixos-anywhere due to a restricted home-IP SSH CIDR:"
+            echo "bun run vm:install-nixos"
             echo "bun run ssh:config"
             echo "ssh cloudtop"
             echo '```'

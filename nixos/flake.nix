@@ -4,9 +4,13 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
+    disko = {
+      url = "github:nix-community/disko";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = { self, nixpkgs, nixpkgs-unstable }:
+  outputs = { self, nixpkgs, nixpkgs-unstable, disko }:
     let
       system = "aarch64-linux";
       pkgs = import nixpkgs {
@@ -48,11 +52,14 @@
           qemu-img convert -f raw -O qcow2 "$RAW_FILE" "$out/nixos-cloudtop-aarch64.qcow2"
         '';
 
-      # Full Cloudtop NixOS configuration (pulled & switched automatically on the VM)
+      # Full Cloudtop NixOS configuration (installed directly via `nixos-anywhere` by default,
+      # and kept up to date via pull-based `cloudtop-nixos-sync` on the VM)
       nixosConfigurations.cloudtop = nixpkgs.lib.nixosSystem {
         inherit system;
         specialArgs = { inherit pkgsUnstable; };
         modules = [
+          disko.nixosModules.disko
+          ./modules/disko-oci.nix
           ./modules/hardware-oci.nix
           ./modules/system-base.nix
           ./modules/dev-toolchains.nix
@@ -64,9 +71,10 @@
         ];
       };
 
-      # Lightweight CI verification targets
+      # Lightweight CI verification targets (evaluates cloudtop, diskoScript, and optional custom image)
       checks.${system}.eval = pkgs.runCommand "check-cloudtop-eval" { } ''
         echo "${self.nixosConfigurations.cloudtop.config.system.build.toplevel.drvPath}" > "$out"
+        echo "${self.nixosConfigurations.cloudtop.config.system.build.diskoScript.drvPath}" >> "$out"
         echo "${self.packages.${system}.oci-image.drvPath}" >> "$out"
       '';
     };

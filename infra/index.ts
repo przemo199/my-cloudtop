@@ -33,3 +33,4 @@ export const publicIp = compute.reservedPublicIp
   : undefined;
 export const privateIp = compute.instance ? pulumi.secret(compute.instance.privateIp) : undefined;
 export const instanceEnabled = config.enableInstance;
+export const bootstrapMode = config.useCustomImage ? "custom-image" : "nixos-anywhere";

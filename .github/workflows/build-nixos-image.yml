@@ -1,14 +1,9 @@
-name: Build & Upload NixOS ARM64 OCI Image
+name: Build & Upload NixOS ARM64 OCI Image (Optional Custom Image Mode)
 
 on:
+  # Opt-in only: my-cloudtop defaults to `nixos-anywhere` on Always Free OCI Ubuntu ARM64.
+  # Dispatch this workflow manually only when using `CLOUDTOP_USE_CUSTOM_IMAGE=true`.
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - "nixos/flake.nix"
-      - "nixos/modules/hardware-oci.nix"
-      - "nixos/modules/base-image.nix"
-      - ".github/actions/build-upload-nixos-image/**"
 
 concurrency:
   group: build-nixos-oci-image

@@ -112,9 +112,22 @@ export const InfraEnvSchema = z
       .refine(
         (val) => {
           const t = val.trim();
-          return t.startsWith("ssh-") || t.startsWith("ecdsa-") || t.startsWith("sk-");
+          return (t.startsWith("ssh-") || t.startsWith("ecdsa-") || t.startsWith("sk-")) && !/[\r\n\0]/.test(t);
         },
-        "CLOUDTOP_SSH_PUBLIC_KEY must be an OpenSSH public key (not a private key!)",
+        "CLOUDTOP_SSH_PUBLIC_KEY must be a single-line OpenSSH public key (not a private key!)",
+      ),
+    // Optional ephemeral SSH public key injected ONLY into throwaway Ubuntu cloud-init user_data
+    // during automated CI nixos-anywhere installs (never added to NixOS ssh_authorized_keys).
+    CLOUDTOP_BOOTSTRAP_SSH_PUBLIC_KEY: z
+      .string()
+      .optional()
+      .refine(
+        (val) => {
+          if (!val || !val.trim()) return true;
+          const t = val.trim();
+          return (t.startsWith("ssh-") || t.startsWith("ecdsa-") || t.startsWith("sk-")) && !/[\r\n\0]/.test(t);
+        },
+        "CLOUDTOP_BOOTSTRAP_SSH_PUBLIC_KEY must be a single-line OpenSSH public key (not a private key!)",
       ),
     CLOUDTOP_SSH_ALLOWED_CIDR: z
       .string()
@@ -130,10 +143,12 @@ export const InfraEnvSchema = z
     CLOUDTOP_BOOT_VOLUME_GB: intFromEnv(80, 50, 150),
     CLOUDTOP_DATA_VOLUME_GB: intFromEnv(120, 50, 150),
 
-    // NixOS custom image & two-phase rollout
+    // OS bootstrap mode: default "false" launches OCI Always Free platform Ubuntu ARM64 for `nixos-anywhere`
+    // (zero custom-image quota / zero PAYG requirement). Set "true" to build & import the custom NixOS .qcow2 image.
+    CLOUDTOP_USE_CUSTOM_IMAGE: boolFromEnv(false),
     CLOUDTOP_NIXOS_IMAGE_OBJECT: z.string().min(1).default("images/nixos-cloudtop-aarch64.qcow2"),
     CLOUDTOP_ENABLE_INSTANCE: boolFromEnv(false),
-    // Set to "false" after the VM has launched to delete the 3 GB custom image from OCI ($0/mo strictly Always Free)
+    // Only relevant when CLOUDTOP_USE_CUSTOM_IMAGE=true: set "false" post-launch to delete the 3 GB custom image
     CLOUDTOP_KEEP_CUSTOM_IMAGE: boolFromEnv(true),
     CLOUDTOP_PROTECT_CRITICAL: boolFromEnv(true),
   })
@@ -196,6 +211,7 @@ export type InfraConfig = {
   githubRepo: string;
   githubBranch: string;
   sshPublicKey: string;
+  bootstrapSshPublicKey?: string;
   sshAllowedCidr: string;
   enableMosh: boolean;
   exposeWeb: boolean;
@@ -204,6 +220,7 @@ export type InfraConfig = {
   memoryGb: number;
   bootVolumeGb: number;
   dataVolumeGb: number;
+  useCustomImage: boolean;
   nixosImageObject: string;
   enableInstance: boolean;
   keepCustomImage: boolean;
@@ -230,6 +247,7 @@ export function loadInfraConfig(env: Record<string, string | undefined> = proces
     githubRepo: parsed.CLOUDTOP_GITHUB_REPO.trim(),
     githubBranch: parsed.CLOUDTOP_GITHUB_BRANCH.trim(),
     sshPublicKey: parsed.CLOUDTOP_SSH_PUBLIC_KEY.trim(),
+    bootstrapSshPublicKey: parsed.CLOUDTOP_BOOTSTRAP_SSH_PUBLIC_KEY?.trim() || undefined,
     sshAllowedCidr: parsed.CLOUDTOP_SSH_ALLOWED_CIDR.trim(),
     enableMosh: parsed.CLOUDTOP_ENABLE_MOSH,
     exposeWeb: parsed.CLOUDTOP_EXPOSE_WEB,
@@ -238,6 +256,7 @@ export function loadInfraConfig(env: Record<string, string | undefined> = proces
     memoryGb: parsed.CLOUDTOP_MEMORY_GB,
     bootVolumeGb: parsed.CLOUDTOP_BOOT_VOLUME_GB,
     dataVolumeGb: parsed.CLOUDTOP_DATA_VOLUME_GB,
+    useCustomImage: parsed.CLOUDTOP_USE_CUSTOM_IMAGE,
     nixosImageObject: parsed.CLOUDTOP_NIXOS_IMAGE_OBJECT.trim(),
     enableInstance: parsed.CLOUDTOP_ENABLE_INSTANCE,
     keepCustomImage: parsed.CLOUDTOP_KEEP_CUSTOM_IMAGE,
