@@ -180,7 +180,7 @@ describe("OCI MCP server safety & stdio protocol", () => {
   });
 
   test("boots over stdio and serves initialize + tools/list with all 10 OCI tools", async () => {
-    const proc = Bun.spawn(["bun", "run", "mcp/oci-server/src/index.ts"], {
+    const proc = Bun.spawn(["bun", "run", "mcp/oci-server/src/cli.ts"], {
       cwd: REPO_ROOT,
       stdin: "pipe",
       stdout: "pipe",
@@ -440,6 +440,9 @@ describe("allowlist-first .gitignore safety", () => {
       "infra/index.ts",
       "infra/Pulumi.yaml",
       "mcp/oci-server/src/index.ts",
+      "mcp/oci-server/src/cli.ts",
+      "mcp/oci-server/tsconfig.json",
+      "mcp/oci-server/test/oci-mcp-server.test.mjs",
       "nixos/flake.nix",
       "nixos/modules/hardware-oci.nix",
       "nixos/modules/dev-toolchains.nix",

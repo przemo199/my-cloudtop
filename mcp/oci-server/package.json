@@ -1,9 +1,35 @@
 {
   "name": "@my-cloudtop/oci-mcp-server",
+  "version": "0.1.0",
+  "description": "Runtime-agnostic Model Context Protocol (MCP) server for Oracle Cloud Infrastructure (OCI) — read-only by default with guarded non-destructive power actions.",
   "private": true,
   "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
   "bin": {
-    "my-cloudtop-oci-mcp": "./src/index.ts"
+    "oci-mcp-server": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.json && node --test test/oci-mcp-server.test.mjs",
+    "start": "node ./dist/cli.js",
+    "prepack": "tsc -p tsconfig.json"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
@@ -12,8 +38,11 @@
     "oci-identity": "^2.100.0",
     "oci-limits": "^2.100.0",
     "oci-objectstorage": "^2.100.0",
-    "oci-secrets": "^2.100.0",
     "oci-vault": "^2.100.0",
     "zod": "^4.6.6"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^7.0.2"
   }
 }

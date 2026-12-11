@@ -20,7 +20,7 @@ This repository declaratively manages a personal **Oracle Cloud Infrastructure (
 ## Repository Map
 
 - `infra/` — Pulumi (`runtime: bun`, TypeScript, `@pulumi/oci`) provisioning VCN, NSG, Standard Default Vault + software key, Instance Principal IAM, Assets/Backups bucket, NixOS custom image import, A1.Flex VM, and 120 GB `/data` volume.
-- `mcp/oci-server/` — Custom Bun + TypeScript OCI MCP server (`bun run mcp:oci`). Auto-authenticates via `.env` / `~/.oci/config` locally or Instance Principal on the Cloudtop.
+- `mcp/oci-server/` — Runtime-agnostic TypeScript OCI MCP server (Node.js >= 20, Bun, Deno; `bun run mcp:oci` / `bun run mcp:oci:build`). Auto-authenticates via env vars / optional SOPS dotenv / `~/.oci/config` locally or Instance Principal on OCI VMs.
 - `nixos/` — Declarative NixOS `aarch64-linux` flake (`nixos/flake.nix`) containing both the minimal `qcow-efi` OCI bootstrap image (`packages.aarch64-linux.oci-image`) and the full cloudtop (`nixosConfigurations.cloudtop`).
 - `scripts/` — Bun TypeScript utilities (`setup.ts`, `doctor.ts`, `sops-env.ts`, `sops-init.ts`, `bootstrap-state-bucket.ts`, `oci-bootstrap-helpers.ts`, `vault-bootstrap.ts`, `ssh-config.ts`, `pulumi-runner.ts`, `oci-vault-sync.ts`, `ci-export-sops.ts`).
 - `.github/workflows/` — CI validation (`ci.yml`), one-click chained bootstrap (`bootstrap-deploy.yml`), ARM64 NixOS image builder (`build-nixos-image.yml`), and Pulumi preview/apply (`infra.yml`).

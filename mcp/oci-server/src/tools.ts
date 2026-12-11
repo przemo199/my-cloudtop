@@ -9,19 +9,17 @@ import {
   configureClientRegion,
   createOciRuntimeContext,
   resolveCompartmentId,
+  type OciAuthOptions,
   type OciRuntimeContext,
-} from "./auth.ts";
+} from "./auth.js";
 
-let cachedContextPromise: Promise<OciRuntimeContext> | null = null;
-
-function getContext(): Promise<OciRuntimeContext> {
-  if (!cachedContextPromise) {
-    cachedContextPromise = createOciRuntimeContext().catch((err) => {
-      cachedContextPromise = null;
-      throw err;
-    });
-  }
-  return cachedContextPromise;
+export interface RegisterOciToolsOptions {
+  /** Override environment variables used to resolve OCI authentication (defaults to process.env). */
+  env?: Record<string, string | undefined>;
+  /** Optional auth options (for example, explicit SOPS dotenv file path). */
+  authOptions?: OciAuthOptions;
+  /** Optional custom context provider (useful for programmatic use and tests). */
+  getContext?: () => Promise<OciRuntimeContext>;
 }
 
 interface CloseableClient {
@@ -101,7 +99,26 @@ export function assertMutationAllowed(
   }
 }
 
-export function registerOciTools(server: McpServer): void {
+export function registerOciTools(
+  server: McpServer,
+  options: RegisterOciToolsOptions = {},
+): void {
+  let cachedContextPromise: Promise<OciRuntimeContext> | null = null;
+
+  const getContext = (): Promise<OciRuntimeContext> => {
+    if (options.getContext) {
+      return options.getContext();
+    }
+    if (!cachedContextPromise) {
+      cachedContextPromise = createOciRuntimeContext(options.env, options.authOptions).catch(
+        (err) => {
+          cachedContextPromise = null;
+          throw err;
+        },
+      );
+    }
+    return cachedContextPromise;
+  };
   // 1. Whoami / Auth & Safety Status
   server.registerTool(
     "oci_whoami",
@@ -503,7 +520,7 @@ export function registerOciTools(server: McpServer): void {
     {
       title: "List OCI Object Storage Buckets & Objects",
       description:
-        "List Object Storage buckets in the compartment, or list objects inside a specific bucket (useful for checking NixOS .qcow2 images, Pulumi state, and restic backups).",
+        "List Object Storage buckets in the compartment, or list objects inside a specific bucket.",
       inputSchema: {
         compartmentId: z.string().optional(),
         bucketName: z.string().optional().describe("Optional bucket name to list objects inside"),
@@ -658,7 +675,7 @@ export function registerOciTools(server: McpServer): void {
     {
       title: "Power Action on OCI Instance (Guarded)",
       description:
-        "Perform a non-destructive power action (START, SOFTSTOP, SOFTRESET, RESET) on an OCI compute instance. Blocked unless OCI_MCP_ALLOW_MUTATIONS=true and confirm=true. Termination is intentionally disallowed (use Pulumi).",
+        "Perform a non-destructive power action (START, SOFTSTOP, SOFTRESET, RESET) on an OCI compute instance. Blocked unless OCI_MCP_ALLOW_MUTATIONS=true and confirm=true. Termination is intentionally disallowed (use your IaC tool or OCI Console).",
       inputSchema: {
         instanceId: z.string().min(1).describe("OCI Compute Instance OCID"),
         action: z.enum(SAFE_INSTANCE_ACTIONS).describe("Power action to perform"),

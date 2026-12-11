@@ -175,9 +175,9 @@ This repository is hardened for public hosting (see [SECURITY.md](SECURITY.md) f
 
 ---
 
-## Registering the Custom Bun OCI MCP Server
+## Registering the Runtime-Agnostic OCI MCP Server
 
-Run locally (decrypting `config/oci.enc.env` in memory) or directly on the Cloudtop (via Instance Principal):
-- **Command:** `bun`
-- **Args:** `["run", "mcp/oci-server/src/index.ts"]` (working directory: this repo)
+Works on **Node.js (>= 20)**, **Bun**, and **Deno** — locally (via env vars, optional in-memory SOPS dotenv, or `~/.oci/config`) or directly on the Cloudtop (via Instance Principal):
+- **With Bun (from source):** `bun run mcp/oci-server/src/cli.ts` (working directory: this repo)
+- **With Node.js (compiled):** `bun run mcp:oci:build` then `node mcp/oci-server/dist/cli.js`
 - **Default safety:** Read-only (`OCI_MCP_ALLOW_MUTATIONS=false`). Set `OCI_MCP_ALLOW_MUTATIONS=true` only when you want agents to run guarded power actions (`START`, `SOFTSTOP`, `SOFTRESET`, `RESET`). Destructive actions (`TERMINATE`) and plaintext Vault reads are permanently disabled.
