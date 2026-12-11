@@ -1,4 +1,4 @@
-{ config, pkgs, ... }:
+{ config, pkgs, pkgsUnstable, ... }:
 
 {
   # Persist T3 Code (~/.t3) and Antigravity CLI (~/.gemini) state on the protected
@@ -67,33 +67,32 @@
     '';
   };
 
-  # Always-on T3 Code server (`t3 serve`) bound strictly to 127.0.0.1:3773.
-  # Run `t3 up` once over SSH to activate the outbound remote tunnel for your phone,
-  # or forward directly via `ssh -L 3773:127.0.0.1:3773 cloudtop@<IP>`.
-  systemd.services.cloudtop-t3-serve = {
-    description = "T3 Code agent control server (t3 serve)";
-    after = [ "network-online.target" "data.mount" "cloudtop-t3-bootstrap.service" ];
-    wants = [ "network-online.target" ];
-    requires = [ "cloudtop-t3-bootstrap.service" ];
-    wantedBy = [ "multi-user.target" ];
-    unitConfig.RequiresMountsFor = "/data";
-    serviceConfig = {
-      Type = "simple";
-      User = "cloudtop";
-      Group = "users";
-      WorkingDirectory = "/data/projects";
-      Restart = "on-failure";
-      RestartSec = "5s";
-      EnvironmentFile = "-/data/t3/state/service.env";
-      Environment = [
-        "HOME=/home/cloudtop"
-        "T3CODE_HOST=127.0.0.1"
-        "T3CODE_PORT=3773"
-        "OCI_AUTH_MODE=InstancePrincipal"
-        "PATH=/home/cloudtop/.local/bin:/data/t3/bin:/data/antigravity/bin:/run/current-system/sw/bin"
-      ];
-      ExecStart = "/home/cloudtop/.local/bin/t3 serve";
-    };
+  # Order lingered user managers (such as `t3code.service` installed by `t3 up`) after
+  # /data mount and ~/.t3 symlink bootstrap. Ordering-only (After, not Requires) so SSH
+  # logins still succeed even if the /data block volume is temporarily detached.
+  systemd.services."user@".after = [ "data.mount" "cloudtop-t3-bootstrap.service" ];
+
+  # Let `t3 up` own and manage its official user systemd unit (~/.config/systemd/user/t3code.service)
+  # so T3 Connect tunnels, `t3 status`, and self-updates work without a competing `t3 serve` process.
+  # Attach a drop-in override (/etc/systemd/user/t3code.service.d/overrides.conf) so `t3code.service`
+  # inherits Cloudtop's PATH, OCI Instance Principal auth, and /data toolchain caches.
+  systemd.user.units."t3code.service" = {
+    overrideStrategy = "asDropin";
+    text = ''
+      [Service]
+      Environment="OCI_AUTH_MODE=InstancePrincipal"
+      Environment="PATH=/home/cloudtop/.local/bin:/data/t3/bin:/data/antigravity/bin:/data/cache/cargo/bin:/run/wrappers/bin:/home/cloudtop/.nix-profile/bin:/run/current-system/sw/bin"
+      Environment="JAVA_HOME=${config.programs.java.package}"
+      Environment="RUST_SRC_PATH=${pkgsUnstable.rustPlatform.rustLibSrc}"
+      Environment="GRADLE_USER_HOME=/data/cache/gradle"
+      Environment="MAVEN_OPTS=-Dmaven.repo.local=/data/cache/m2/repository"
+      Environment="CARGO_HOME=/data/cache/cargo"
+      Environment="BUN_INSTALL_CACHE_DIR=/data/cache/bun"
+      Environment="UV_CACHE_DIR=/data/cache/uv"
+      Environment="PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1"
+      Environment="PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=${pkgs.chromium}/bin/chromium"
+      Environment="PUPPETEER_EXECUTABLE_PATH=${pkgs.chromium}/bin/chromium"
+    '';
   };
 
   # Put ~/.local/bin FIRST on interactive shells so `kotlin` (JetBrains Kotlin Toolchain),
