@@ -4,9 +4,11 @@
   "type": "module",
   "workspaces": [
     "infra",
-    "mcp/oci-server",
     "scripts"
   ],
+  "dependencies": {
+    "oci-mcp-server": "^0.1.0"
+  },
   "scripts": {
     "setup": "bun run scripts/src/setup.ts",
     "doctor": "bun run scripts/src/doctor.ts",
@@ -24,9 +26,8 @@
     "vault:bootstrap": "bun run scripts/src/vault-bootstrap.ts",
     "vault:sync": "bun run scripts/src/oci-vault-sync.ts",
     "ssh:config": "bun run scripts/src/ssh-config.ts",
-    "mcp:oci": "bun run mcp/oci-server/src/cli.ts",
-    "mcp:oci:build": "bun run --cwd mcp/oci-server build",
-    "typecheck": "tsc --noEmit && bun run --cwd mcp/oci-server typecheck",
+    "mcp:oci": "oci-mcp-server",
+    "typecheck": "tsc --noEmit",
     "test": "bun test"
   },
   "devDependencies": {

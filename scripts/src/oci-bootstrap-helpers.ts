@@ -7,7 +7,7 @@ import {
   configureClientRegion,
   createOciRuntimeContext,
   resolveCompartmentId,
-} from "../../mcp/oci-server/src/auth.ts";
+} from "./oci-auth.ts";
 import {
   ENCRYPTED_ENV_PATH,
   ENCRYPTED_ENV_REL,

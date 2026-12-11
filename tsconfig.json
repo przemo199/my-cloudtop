@@ -16,7 +16,6 @@
   },
   "include": [
     "infra/**/*.ts",
-    "mcp/**/*.ts",
     "scripts/**/*.ts"
   ],
   "exclude": [

@@ -13,7 +13,6 @@ updates:
     directories:
       - "/"
       - "/infra"
-      - "/mcp/oci-server"
       - "/scripts"
     schedule:
       interval: "weekly"

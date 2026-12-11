@@ -24,8 +24,6 @@
 !config/oci.enc.env
 !infra/
 !infra/**
-!mcp/
-!mcp/**
 !nixos/
 !nixos/**
 !scripts/

@@ -88,7 +88,7 @@ export function createSecurityAndStorage(
   // Least-privilege policy for Instance Principal running on the cloudtop VM:
   // 1. Read secrets from OCI Vault (GitHub deploy key, Komodo tokens, restic passphrase)
   // 2. Read/write objects ONLY in the assets/backups bucket (for restic backups)
-  // 3. Read-only inspection of compute/network/volumes/vaults (for the on-VM Bun OCI MCP server)
+  // 3. Read-only inspection of compute/network/volumes/vaults (for the on-VM `oci-mcp-server`)
   const instancePolicy = new oci.identity.Policy(
     "cloudtop-instance-policy",
     {

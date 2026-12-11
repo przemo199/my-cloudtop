@@ -7,15 +7,17 @@ import {
   normalizePemKey,
 } from "../../infra/src/config.ts";
 import {
+  DEFAULT_SERVER_INSTRUCTIONS,
   SAFE_INSTANCE_ACTIONS,
   assertMutationAllowed,
-} from "../../mcp/oci-server/src/tools.ts";
+} from "oci-mcp-server";
 import {
   isOciNotFoundError,
   resolveStateBucketTarget,
 } from "../src/bootstrap-state-bucket.ts";
 import { selectAvailableAdIndex } from "../src/check-a1-ready.ts";
 import { shouldMaskEnvKey, shouldMaskEnvValue } from "../src/ci-export-sops.ts";
+import { createOciRuntimeContext, normalizeOciAuthEnv } from "../src/oci-auth.ts";
 import {
   formatDotEnv,
   parseOciConfigSnippet,
@@ -127,8 +129,8 @@ describe("infra config guardrails", () => {
     ).toThrow(/valid PEM private key/);
   });
 
-  test("allows InstancePrincipal auth mode without API key env vars", () => {
-    const cfg = loadInfraConfig({
+  test("allows InstancePrincipal and EnvApiKey aliases in OCI_AUTH_MODE", () => {
+    const ipCfg = loadInfraConfig({
       OCI_AUTH_MODE: "InstancePrincipal",
       OCI_TENANCY_OCID: BASE_ENV.OCI_TENANCY_OCID,
       OCI_REGION: BASE_ENV.OCI_REGION,
@@ -137,7 +139,17 @@ describe("infra config guardrails", () => {
       CLOUDTOP_GITHUB_REPO: BASE_ENV.CLOUDTOP_GITHUB_REPO,
       CLOUDTOP_SSH_PUBLIC_KEY: BASE_ENV.CLOUDTOP_SSH_PUBLIC_KEY,
     });
-    expect(cfg.authMode).toBe("InstancePrincipal");
+    expect(ipCfg.authMode).toBe("InstancePrincipal");
+
+    const envApiKeyCfg = loadInfraConfig({
+      ...BASE_ENV,
+      OCI_AUTH_MODE: "EnvApiKey",
+    });
+    expect(envApiKeyCfg.authMode).toBe("ApiKey");
+
+    expect(() =>
+      loadInfraConfig({ ...BASE_ENV, OCI_AUTH_MODE: "InvalidMode" }),
+    ).toThrow();
   });
 });
 
@@ -179,8 +191,44 @@ describe("OCI MCP server safety & stdio protocol", () => {
     expect(() => assertMutationAllowed(true, true, "SOFTRESET")).not.toThrow();
   });
 
-  test("boots over stdio and serves initialize + tools/list with all 10 OCI tools", async () => {
-    const proc = Bun.spawn(["bun", "run", "mcp/oci-server/src/cli.ts"], {
+  test("normalizes OCI_AUTH_MODE=ApiKey to EnvApiKey for oci-mcp-server compatibility", async () => {
+    expect(normalizeOciAuthEnv({ OCI_AUTH_MODE: "ApiKey" })).toEqual({
+      OCI_AUTH_MODE: "EnvApiKey",
+    });
+    expect(normalizeOciAuthEnv({ OCI_AUTH_MODE: "InstancePrincipal" })).toEqual({
+      OCI_AUTH_MODE: "InstancePrincipal",
+    });
+    expect(normalizeOciAuthEnv({})).toEqual({});
+
+    const pem = "-----BEGIN PRIVATE KEY-----\nabc123\n-----END PRIVATE KEY-----";
+    const ctx = await createOciRuntimeContext({
+      OCI_AUTH_MODE: "ApiKey",
+      OCI_TENANCY_OCID: "ocid1.tenancy.oc1..example",
+      OCI_USER_OCID: "ocid1.user.oc1..example",
+      OCI_FINGERPRINT: "aa:bb:cc:dd:ee:ff",
+      OCI_REGION: "eu-frankfurt-1",
+      OCI_PRIVATE_KEY: pem,
+      OCI_SKIP_SOPS: "true",
+    });
+    expect(ctx.authMode).toBe("EnvApiKey");
+    expect(ctx.regionId).toBe("eu-frankfurt-1");
+  });
+
+  test("boots installed oci-mcp-server via package.json mcp:oci script with clean stderr and all 31 tools", async () => {
+    const installedPkg = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, "node_modules", "oci-mcp-server", "package.json"), "utf8"),
+    ) as { version: string };
+
+    const versionProc = Bun.spawnSync(["bun", "run", "--silent", "mcp:oci", "--", "--version"], {
+      cwd: REPO_ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(versionProc.exitCode).toBe(0);
+    expect(versionProc.stderr.toString("utf8").trim()).toBe("");
+    expect(versionProc.stdout.toString("utf8").trim()).toBe(installedPkg.version);
+
+    const proc = Bun.spawn(["bun", "run", "--silent", "mcp:oci"], {
       cwd: REPO_ROOT,
       stdin: "pipe",
       stdout: "pipe",
@@ -219,7 +267,21 @@ describe("OCI MCP server safety & stdio protocol", () => {
     const messages = stdout
       .split(/\r?\n/)
       .filter((line) => line.trim().startsWith("{"))
-      .map((line) => JSON.parse(line) as { id?: number; result?: { tools?: Array<{ name: string }> } });
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            id?: number;
+            result?: {
+              serverInfo?: { name?: string };
+              instructions?: string;
+              tools?: Array<{ name: string }>;
+            };
+          },
+      );
+
+    const initResp = messages.find((m) => m.id === 1);
+    expect(initResp?.result?.serverInfo?.name).toBe("oci-mcp-server");
+    expect(initResp?.result?.instructions).toBe(DEFAULT_SERVER_INSTRUCTIONS);
 
     const listResp = messages.find((m) => m.id === 2);
     expect(listResp).toBeDefined();
@@ -229,8 +291,9 @@ describe("OCI MCP server safety & stdio protocol", () => {
     expect(toolNames).toContain("oci_check_a1_capacity");
     expect(toolNames).toContain("oci_list_volumes");
     expect(toolNames).toContain("oci_list_vault_secrets");
+    expect(toolNames).toContain("oci_always_free_audit");
     expect(toolNames).toContain("oci_instance_action");
-    expect(toolNames.length).toBe(10);
+    expect(toolNames.length).toBe(31);
   });
 });
 
@@ -415,7 +478,7 @@ describe("allowlist-first .gitignore safety", () => {
       "scripts/id_ed25519",
       "nixos/result",
       "nixos/cloudtop.qcow2",
-      "mcp/oci-server/.secrets/token.txt",
+      "mcp/oci-server/src/index.ts",
       "node_modules/foo/index.js",
     ];
     for (const p of mustIgnore) {
@@ -439,14 +502,11 @@ describe("allowlist-first .gitignore safety", () => {
       ".github/dependabot.yml",
       "infra/index.ts",
       "infra/Pulumi.yaml",
-      "mcp/oci-server/src/index.ts",
-      "mcp/oci-server/src/cli.ts",
-      "mcp/oci-server/tsconfig.json",
-      "mcp/oci-server/test/oci-mcp-server.test.mjs",
       "nixos/flake.nix",
       "nixos/modules/hardware-oci.nix",
       "nixos/modules/dev-toolchains.nix",
       "scripts/src/doctor.ts",
+      "scripts/src/oci-auth.ts",
       "scripts/src/setup.ts",
       "scripts/src/sops-env.ts",
       "scripts/src/vault-bootstrap.ts",

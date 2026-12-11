@@ -6,7 +6,7 @@ import {
   configureClientRegion,
   createOciRuntimeContext,
   resolveCompartmentId,
-} from "../../mcp/oci-server/src/auth.ts";
+} from "./oci-auth.ts";
 import { loadMergedEnv } from "./sops-env.ts";
 
 export interface AdAvailability {

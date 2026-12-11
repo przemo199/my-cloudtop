@@ -64,8 +64,18 @@ export function isValidPemPrivateKey(pem: string): boolean {
 
 export const InfraEnvSchema = z
   .object({
-    // OCI authentication
-    OCI_AUTH_MODE: z.enum(["ApiKey", "InstancePrincipal"]).default("ApiKey"),
+    // OCI authentication (accepts "EnvApiKey" as an alias for "ApiKey" for parity with oci-mcp-server)
+    OCI_AUTH_MODE: z.preprocess(
+      (v) => {
+        if (typeof v !== "string") return v;
+        const trimmed = v.trim();
+        const lower = trimmed.toLowerCase();
+        if (lower === "" || lower === "apikey" || lower === "envapikey") return "ApiKey";
+        if (lower === "instanceprincipal") return "InstancePrincipal";
+        return trimmed;
+      },
+      z.enum(["ApiKey", "InstancePrincipal"]).default("ApiKey"),
+    ),
     OCI_TENANCY_OCID: notPlaceholder("OCI_TENANCY_OCID").refine(
       (v) => v.startsWith("ocid1.tenancy."),
       "OCI_TENANCY_OCID must start with ocid1.tenancy.",

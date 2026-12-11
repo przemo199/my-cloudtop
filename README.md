@@ -1,6 +1,6 @@
 # my-cloudtop
 
-Declarative **Oracle Cloud Infrastructure (OCI)** Always Free **NixOS ARM64 (`aarch64-linux`) Cloudtop** — managed with **Bun + TypeScript**, **Pulumi** (self-managed OCI Object Storage state, no Pulumi Cloud account), **`sops` + `age`** encrypted repo secrets (just 1 GitHub Secret), a custom **Bun OCI MCP server**, **OCI Vault + Instance Principal**, **T3 Code + Antigravity**, **Docker + Komodo**, **XFCE + XRDP + Chromium/Playwright**, and daily encrypted **`restic`** backups.
+Declarative **Oracle Cloud Infrastructure (OCI)** Always Free **NixOS ARM64 (`aarch64-linux`) Cloudtop** — managed with **Bun + TypeScript**, **Pulumi** (self-managed OCI Object Storage state, no Pulumi Cloud account), **`sops` + `age`** encrypted repo secrets (just 1 GitHub Secret), the standalone [**`oci-mcp-server`**](https://www.npmjs.com/package/oci-mcp-server) npm package, **OCI Vault + Instance Principal**, **T3 Code + Antigravity**, **Docker + Komodo**, **XFCE + XRDP + Chromium/Playwright**, and daily encrypted **`restic`** backups.
 
 ---
 
@@ -14,7 +14,7 @@ Declarative **Oracle Cloud Infrastructure (OCI)** Always Free **NixOS ARM64 (`aa
 | **IaC & State** | **Pulumi (`runtime: bun`, TypeScript)** | Self-managed state in Always Free OCI Object Storage (zero Pulumi Cloud account); `protect: true` on VM, `/data` volume, Vault, and Reserved IP |
 | **Repo Secrets** | **`sops` + `age`** (`config/oci.enc.env`) | Encrypted in Git; decrypted strictly in memory locally & in CI using a **single GitHub Secret (`SOPS_AGE_KEY`)** |
 | **VM Secrets** | **OCI Standard Default Vault (`SOFTWARE` key)** | **$0/mo Always Free**; fetched into RAM-only `/run/cloudtop-secrets/` via **Instance Principal** (zero static OCI keys or `age` keys on VM disk) |
-| **Agent OCI Control** | Custom **Bun + TypeScript OCI MCP server** (`mcp/oci-server/`) | Official `oci-*` npm SDKs; read-only by default; auto-authenticates via `config/oci.enc.env`/`~/.oci/config` locally and **Instance Principal** on the VM |
+| **Agent OCI Control** | Standalone [**`oci-mcp-server`**](https://www.npmjs.com/package/oci-mcp-server) npm package | Runtime-agnostic (Node.js >= 20, Bun, Deno), 31 tools across 8 toolsets; read-only by default; auto-authenticates via `config/oci.enc.env`/`~/.oci/config` locally and **Instance Principal** on the VM |
 | **Phone & Remote Access** | **T3 Code (`t3 up`)** + hardened key-only SSH + Mosh | Only TCP `22`, UDP `60000–60010` (Mosh), and ICMP PMTUD open in OCI NSG; T3 (`3773`), Komodo (`9120`), and XRDP (`3389`) stay bound to `127.0.0.1` |
 | **Small Apps** | **Docker + Compose + Komodo** | Komodo manages GitHub-hosted Docker apps, host CPU/RAM/disk metrics (`/data`), alerts, and persistent web terminals |
 | **Repo → Cloud Sync** | **Hybrid** | GitHub Actions runs Pulumi (`preview` on PR, `apply` on merge to `main`); the NixOS VM pulls its own `nixos/` flake updates from `main` (no SSH keys in GitHub) |
@@ -79,7 +79,7 @@ bun run setup
 bun run doctor
 git add .
 git status   # verify config/oci.enc.env + .sops.yaml appear and NO plaintext .env or .pem files appear
-git commit -m "Initial my-cloudtop OCI + NixOS + Bun MCP setup"
+git commit -m "Initial my-cloudtop OCI + NixOS setup"
 git push -u origin main
 ```
 
@@ -175,9 +175,11 @@ This repository is hardened for public hosting (see [SECURITY.md](SECURITY.md) f
 
 ---
 
-## Registering the Runtime-Agnostic OCI MCP Server
+## Registering the Standalone OCI MCP Server (`oci-mcp-server`)
 
-Works on **Node.js (>= 20)**, **Bun**, and **Deno** — locally (via env vars, optional in-memory SOPS dotenv, or `~/.oci/config`) or directly on the Cloudtop (via Instance Principal):
-- **With Bun (from source):** `bun run mcp/oci-server/src/cli.ts` (working directory: this repo)
-- **With Node.js (compiled):** `bun run mcp:oci:build` then `node mcp/oci-server/dist/cli.js`
-- **Default safety:** Read-only (`OCI_MCP_ALLOW_MUTATIONS=false`). Set `OCI_MCP_ALLOW_MUTATIONS=true` only when you want agents to run guarded power actions (`START`, `SOFTSTOP`, `SOFTRESET`, `RESET`). Destructive actions (`TERMINATE`) and plaintext Vault reads are permanently disabled.
+Installed from npm ([`oci-mcp-server`](https://www.npmjs.com/package/oci-mcp-server), source at [`przemo199/oci-mcp-server`](https://github.com/przemo199/oci-mcp-server)) — works on **Node.js (>= 20)**, **Bun**, and **Deno**, locally (via env vars, optional in-memory SOPS dotenv, or `~/.oci/config`) or directly on the Cloudtop (via Instance Principal):
+- **From this repo (clean stdio for MCP clients):** `bun run --silent mcp:oci` (pass CLI flags after `--`, e.g. `bun run --silent mcp:oci -- --toolsets core,compute,network,storage,cost`)
+- **Anywhere with Node.js:** `npx -y oci-mcp-server`
+- **Anywhere with Bun:** `bunx oci-mcp-server`
+- **Selectable toolsets (31 tools across 8 toolsets):** Filter loaded tools with `--toolsets` or `OCI_MCP_TOOLSETS` (`core,compute,network,storage,security,monitoring,cost,cloud`). On the Cloudtop VM itself, Instance Principal stays intentionally least-privilege (compute, capacity reports, network, volumes, buckets, vaults, limits); run locally with your OCI user API key for full tenancy/billing audits.
+- **Default safety:** Read-only (`OCI_MCP_ALLOW_MUTATIONS=false`). Set `OCI_MCP_ALLOW_MUTATIONS=true` only when you want agents to run guarded non-destructive actions (`START`, `SOFTSTOP`, `SOFTRESET`, `RESET`, volume backup, read-only PAR <= 24h). Destructive actions (`TERMINATE`/`DELETE`) and plaintext Vault reads are permanently disabled.

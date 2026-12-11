@@ -25,15 +25,11 @@ jobs:
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile
 
-      - name: TypeScript typecheck & build OCI MCP server
-        run: |
-          bun run typecheck
-          bun run mcp:oci:build
+      - name: TypeScript typecheck
+        run: bun run typecheck
 
-      - name: Run unit & security guardrail tests (Bun + Node.js)
-        run: |
-          bun test
-          node --test mcp/oci-server/test/oci-mcp-server.test.mjs
+      - name: Run unit & security guardrail tests
+        run: bun test
 
       - name: Verify SOPS encryption & zero tracked plaintext secrets
         run: |
