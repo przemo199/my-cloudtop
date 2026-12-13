@@ -107,35 +107,29 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Prepare ephemeral SSH credentials
+      - name: Check whether promoted Nix closure already exists on Cloudtop
+        id: check-existing
+        if: inputs.existing_store_path != '' || inputs.promote_from_app != ''
         env:
           CLOUDTOP_HOST: ${{ secrets.CLOUDTOP_HOST }}
           CLOUDTOP_SSH_HOST_KEY: ${{ secrets.CLOUDTOP_SSH_HOST_KEY }}
           CLOUDTOP_APP_DEPLOY_KEY: ${{ secrets.CLOUDTOP_APP_DEPLOY_KEY }}
+          EXISTING_STORE_PATH: ${{ inputs.existing_store_path }}
+          PROMOTE_FROM_APP: ${{ inputs.promote_from_app }}
         run: |
           set -euo pipefail
           if [ -z "$CLOUDTOP_HOST" ] || [ -z "$CLOUDTOP_SSH_HOST_KEY" ] || [ -z "$CLOUDTOP_APP_DEPLOY_KEY" ]; then
             echo "ERROR: CLOUDTOP_HOST, CLOUDTOP_SSH_HOST_KEY, and CLOUDTOP_APP_DEPLOY_KEY secrets are required." >&2
             exit 1
           fi
-          KEY_FILE="$RUNNER_TEMP/cloudtop_appdeploy_key"
-          KNOWN_HOSTS="$RUNNER_TEMP/cloudtop_known_hosts"
-          install -m 600 /dev/null "$KEY_FILE"
-          printf '%s\n' "$CLOUDTOP_APP_DEPLOY_KEY" > "$KEY_FILE"
+          KEY_FILE=$(mktemp "$RUNNER_TEMP/cloudtop_appdeploy_key.XXXXXX")
+          KNOWN_HOSTS=$(mktemp "$RUNNER_TEMP/cloudtop_known_hosts.XXXXXX")
+          trap 'rm -f "$KEY_FILE" "$KNOWN_HOSTS"' EXIT
           chmod 600 "$KEY_FILE"
+          printf '%s\n' "$CLOUDTOP_APP_DEPLOY_KEY" > "$KEY_FILE"
           printf '%s\n' "$CLOUDTOP_SSH_HOST_KEY" > "$KNOWN_HOSTS"
           chmod 644 "$KNOWN_HOSTS"
 
-      - name: Check whether promoted Nix closure already exists on Cloudtop
-        id: check-existing
-        env:
-          CLOUDTOP_HOST: ${{ secrets.CLOUDTOP_HOST }}
-          EXISTING_STORE_PATH: ${{ inputs.existing_store_path }}
-          PROMOTE_FROM_APP: ${{ inputs.promote_from_app }}
-        run: |
-          set -euo pipefail
-          KEY_FILE="$RUNNER_TEMP/cloudtop_appdeploy_key"
-          KNOWN_HOSTS="$RUNNER_TEMP/cloudtop_known_hosts"
           REUSE="false"
           CANDIDATE_PATH="$EXISTING_STORE_PATH"
 
@@ -333,6 +327,8 @@ jobs:
       - name: Push Nix closure & activate app on Cloudtop
         env:
           CLOUDTOP_HOST: ${{ secrets.CLOUDTOP_HOST }}
+          CLOUDTOP_SSH_HOST_KEY: ${{ secrets.CLOUDTOP_SSH_HOST_KEY }}
+          CLOUDTOP_APP_DEPLOY_KEY: ${{ secrets.CLOUDTOP_APP_DEPLOY_KEY }}
           REUSE_CLOSURE: ${{ steps.check-existing.outputs.reuse_closure }}
           STORE_PATH: ${{ steps.resolve-store.outputs.store_path }}
           APP_NAME: ${{ steps.manifest.outputs.app_name }}
@@ -340,8 +336,17 @@ jobs:
           REFRESH_SECRETS: ${{ inputs.refresh_secrets }}
         run: |
           set -euo pipefail
-          KEY_FILE="$RUNNER_TEMP/cloudtop_appdeploy_key"
-          KNOWN_HOSTS="$RUNNER_TEMP/cloudtop_known_hosts"
+          if [ -z "$CLOUDTOP_HOST" ] || [ -z "$CLOUDTOP_SSH_HOST_KEY" ] || [ -z "$CLOUDTOP_APP_DEPLOY_KEY" ]; then
+            echo "ERROR: CLOUDTOP_HOST, CLOUDTOP_SSH_HOST_KEY, and CLOUDTOP_APP_DEPLOY_KEY secrets are required." >&2
+            exit 1
+          fi
+          KEY_FILE=$(mktemp "$RUNNER_TEMP/cloudtop_appdeploy_key.XXXXXX")
+          KNOWN_HOSTS=$(mktemp "$RUNNER_TEMP/cloudtop_known_hosts.XXXXXX")
+          trap 'rm -f "$KEY_FILE" "$KNOWN_HOSTS"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "$CLOUDTOP_APP_DEPLOY_KEY" > "$KEY_FILE"
+          printf '%s\n' "$CLOUDTOP_SSH_HOST_KEY" > "$KNOWN_HOSTS"
+          chmod 644 "$KNOWN_HOSTS"
 
           if [ "$REUSE_CLOSURE" != "true" ]; then
             SSH_OPTS="-i $KEY_FILE -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS -o BatchMode=yes -o ConnectTimeout=20"
@@ -366,7 +371,7 @@ jobs:
             "appdeploy@${CLOUDTOP_HOST}" \
             "$DEPLOY_CMD" < "$MANIFEST_FILE"
 
-      - name: Wipe temporary SSH credentials & manifest
+      - name: Wipe temporary manifest
         if: always()
         run: |
-          rm -f "$RUNNER_TEMP/cloudtop_appdeploy_key" "$RUNNER_TEMP/cloudtop_known_hosts" "$RUNNER_TEMP/cloudtop-app-manifest.json"
+          rm -f "$RUNNER_TEMP/cloudtop-app-manifest.json"

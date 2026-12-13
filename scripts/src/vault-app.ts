@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import * as kms from "oci-keymanagement";
 import * as vault from "oci-vault";
-import { validateAppName } from "./cloudtop-app-deploy.ts";
+import { validateAppName } from "../../nixos/scripts/cloudtop-app-deploy.ts";
 import {
   configureClientRegion,
   createOciRuntimeContext,

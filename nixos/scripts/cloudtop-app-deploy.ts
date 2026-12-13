@@ -1,7 +1,6 @@
 #!/usr/bin/env bun
 import fs from "node:fs";
 import path from "node:path";
-import { z } from "zod";
 
 export const APP_NAME_REGEX = /^[a-z][a-z0-9-]{1,31}$/;
 export const DOMAIN_REGEX =
@@ -9,171 +8,349 @@ export const DOMAIN_REGEX =
 export const NIX_STORE_PATH_REGEX =
   /^\/nix\/store\/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._?-]+$/;
 export const RELATIVE_PATH_REGEX = /^(?!\/)(?!.*\.\.)[A-Za-z0-9._/@-]+$/;
+export const STATIC_ROOT_REGEX = /^(?:\.|(?!\/)(?!.*\.\.)[A-Za-z0-9._/@-]+)$/;
 export const ENV_KEY_REGEX = /^[A-Z_][A-Z0-9_]*$/;
 export const MEMORY_MAX_REGEX = /^\d+[KMG]$/;
 export const HTTP_PATH_REGEX = /^\/[A-Za-z0-9/_.?=&+%*-]*$/;
 export const CRON_NAME_REGEX = /^[a-z][a-z0-9-]{0,31}$/;
 export const ON_CALENDAR_REGEX = /^[A-Za-z0-9*,./: _-]{3,64}$/;
 export const ACME_EMAIL_REGEX = /^[^\s"'\\{}@]+@[^\s"'\\{}@]+\.[^\s"'\\{}@]+$/;
+const VAULT_SECRET_REGEX = /^app-[a-z][a-z0-9-]{1,31}-env$/;
+const ENV_NAME_REGEX = /^[a-z][a-z0-9-]{0,31}$/;
 
 /** Ports reserved by the Cloudtop host itself (SSH, Ferron HTTP/HTTPS, XRDP, T3 Code, Komodo). */
 export const RESERVED_APP_PORTS = new Set([22, 80, 443, 3389, 3773, 9120]);
 
-const noControlChars = (label: string) =>
-  z.string().refine((val) => !/[\r\n\0]/.test(val), {
-    message: `${label} must not contain newlines or NUL bytes`,
-  });
-
-const domainSchema = z
-  .string()
-  .transform((val) => val.trim().toLowerCase())
-  .refine((val) => DOMAIN_REGEX.test(val), {
-    message: "must be a valid lowercase public DNS hostname (e.g. app.example.com)",
-  });
-
-const cronJobSchema = z.object({
-  name: z.string().regex(CRON_NAME_REGEX, "cron name must match ^[a-z][a-z0-9-]{0,31}$"),
-  onCalendar: z
-    .string()
-    .regex(ON_CALENDAR_REGEX, "onCalendar must be a safe systemd OnCalendar expression"),
-  path: z.string().regex(HTTP_PATH_REGEX, "cron path must start with / and contain only URL-safe characters"),
-  method: z.enum(["GET", "POST"]).default("GET"),
-});
-
-const baseManifestFields = {
-  name: z.string().regex(APP_NAME_REGEX, "app name must match ^[a-z][a-z0-9-]{1,31}$"),
-  domains: z
-    .array(domainSchema)
-    .max(10, "at most 10 domains per app")
-    .refine((domains) => new Set(domains).size === domains.length, {
-      message: "domains must not contain duplicates",
-    })
-    .default([]),
-  publicPort: z
-    .number()
-    .int()
-    .refine((port) => port === 80 || (port >= 8080 && port <= 8099), {
-      message: "publicPort must be 80 or in the Ferron public app port range 8080-8099",
-    })
-    .optional(),
-  acmeEmail: z
-    .string()
-    .trim()
-    .regex(ACME_EMAIL_REGEX, "acmeEmail must be a valid email address")
-    .optional(),
-  tls: z.boolean().optional(),
-  flakeRef: noControlChars("flakeRef").max(256).optional(),
-};
-
-const serviceManifestSchema = z.object({
-  ...baseManifestFields,
-  type: z.literal("service").default("service"),
-  exec: z
-    .string()
-    .regex(RELATIVE_PATH_REGEX, "exec must be a relative path inside the Nix store package (no .. or leading /)"),
-  args: z.array(noControlChars("args entry").max(512)).max(64).default([]),
-  port: z
-    .number()
-    .int()
-    .min(1024, "port must be >= 1024")
-    .max(65535, "port must be <= 65535")
-    .refine((port) => !RESERVED_APP_PORTS.has(port), {
-      message: "port conflicts with a reserved Cloudtop host port (22, 80, 443, 3389, 3773, 9120)",
-    }),
-  healthcheckPath: z
-    .string()
-    .regex(HTTP_PATH_REGEX, "healthcheckPath must start with / and contain only URL-safe characters")
-    .default("/"),
-  healthcheckTimeoutSeconds: z.number().int().min(5).max(180).default(45),
-  vaultSecret: z
-    .string()
-    .regex(/^app-[a-z][a-z0-9-]{1,31}-env$/, "vaultSecret must follow app-<name>-env naming")
-    .optional(),
-  env: z
-    .record(
-      z.string().regex(ENV_KEY_REGEX, "env keys must match ^[A-Z_][A-Z0-9_]*$"),
-      noControlChars("env value").max(2048),
-    )
-    .default({}),
-  memoryMax: z
-    .string()
-    .regex(MEMORY_MAX_REGEX, "memoryMax must look like 256M, 512M, or 2G")
-    .default("512M"),
-  setCfConnectingIp: z.boolean().default(false),
-  blockExternalPaths: z
-    .array(z.string().regex(HTTP_PATH_REGEX, "blockExternalPaths entries must start with /"))
-    .max(20)
-    .default([]),
-  cron: z
-    .array(cronJobSchema)
-    .max(10)
-    .default([])
-    .refine((jobs) => new Set(jobs.map((j) => j.name)).size === jobs.length, {
-      message: "cron job names must be unique within an app",
-    }),
-});
-
-const staticManifestSchema = z.object({
-  ...baseManifestFields,
-  type: z.literal("static"),
-  root: z
-    .string()
-    .regex(/^(?:\.|(?!\/)(?!.*\.\.)[A-Za-z0-9._/@-]+)$/, "root must be '.' or a relative path without '..'")
-    .default("."),
-});
-
-export const AppManifestSchema = z
-  .discriminatedUnion("type", [serviceManifestSchema, staticManifestSchema])
-  .superRefine((manifest, ctx) => {
-    const hasDomains = manifest.domains.length > 0;
-    const hasPublicPort = manifest.publicPort !== undefined;
-    if (!hasDomains && !hasPublicPort) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["domains"],
-        message: "specify at least one public domain or a publicPort (80 or 8080-8099)",
-      });
-    }
-    if (hasDomains && hasPublicPort) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["publicPort"],
-        message: "set either domains (HTTPS virtual host) or publicPort (direct IP:port HTTP), not both",
-      });
-    }
-    if (hasPublicPort && manifest.tls === true) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["tls"],
-        message: "automatic TLS requires a public domain; set tls=false when using publicPort",
-      });
-    }
-    if (manifest.type === "service" && manifest.vaultSecret) {
-      const expected = `app-${manifest.name}-env`;
-      if (manifest.vaultSecret !== expected) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["vaultSecret"],
-          message: `vaultSecret must be "${expected}" for app "${manifest.name}" (cross-app secret access is forbidden)`,
-        });
-      }
-    }
-  });
-
-export type AppManifest = z.infer<typeof AppManifestSchema>;
-export type ServiceAppManifest = z.infer<typeof serviceManifestSchema>;
-export type StaticAppManifest = z.infer<typeof staticManifestSchema>;
-export type AppCronJob = z.infer<typeof cronJobSchema>;
-
-export function validateAppManifest(raw: unknown): AppManifest {
-  const normalized =
-    typeof raw === "object" && raw !== null && !("type" in raw)
-      ? { type: "service", ...raw }
-      : raw;
-  return AppManifestSchema.parse(normalized);
+export interface AppCronJob {
+  name: string;
+  onCalendar: string;
+  path: string;
+  method: "GET" | "POST";
 }
 
-const ENV_NAME_REGEX = /^[a-z][a-z0-9-]{0,31}$/;
+interface BaseAppManifest {
+  name: string;
+  domains: string[];
+  publicPort?: number;
+  acmeEmail?: string;
+  tls?: boolean;
+  flakeRef?: string;
+}
+
+export interface ServiceAppManifest extends BaseAppManifest {
+  type: "service";
+  exec: string;
+  args: string[];
+  port: number;
+  healthcheckPath: string;
+  healthcheckTimeoutSeconds: number;
+  vaultSecret?: string;
+  env: Record<string, string>;
+  memoryMax: string;
+  setCfConnectingIp: boolean;
+  blockExternalPaths: string[];
+  cron: AppCronJob[];
+}
+
+export interface StaticAppManifest extends BaseAppManifest {
+  type: "static";
+  root: string;
+}
+
+export type AppManifest = ServiceAppManifest | StaticAppManifest;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function assertString(value: unknown, label: string): string {
+  if (typeof value !== "string") {
+    throw new Error(`Manifest field "${label}" must be a string.`);
+  }
+  return value;
+}
+
+function assertNoControlChars(value: unknown, label: string, maxLen?: number): string {
+  const str = assertString(value, label);
+  if (/[\r\n\0]/.test(str)) {
+    throw new Error(`${label} must not contain newlines or NUL bytes.`);
+  }
+  if (maxLen !== undefined && str.length > maxLen) {
+    throw new Error(`${label} must be at most ${maxLen} characters.`);
+  }
+  return str;
+}
+
+function assertIntegerInRange(value: unknown, label: string, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`Manifest field "${label}" must be an integer between ${min} and ${max}.`);
+  }
+  return value;
+}
+
+function assertBoolean(value: unknown, label: string): boolean {
+  if (typeof value !== "boolean") {
+    throw new Error(`Manifest field "${label}" must be a boolean.`);
+  }
+  return value;
+}
+
+function parseDomains(raw: unknown): string[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new Error('Manifest field "domains" must be an array of hostnames.');
+  }
+  if (raw.length > 10) {
+    throw new Error("at most 10 domains per app.");
+  }
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const normalized = assertString(raw[i], `domains[${i}]`).trim().toLowerCase();
+    if (!DOMAIN_REGEX.test(normalized)) {
+      throw new Error(
+        `Invalid domain "${normalized}": must be a valid lowercase public DNS hostname (e.g. app.example.com).`,
+      );
+    }
+    if (seen.has(normalized)) {
+      throw new Error(`domains must not contain duplicates ("${normalized}").`);
+    }
+    seen.add(normalized);
+    result.push(normalized);
+  }
+  return result;
+}
+
+function parseCronJobs(raw: unknown): AppCronJob[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new Error('Manifest field "cron" must be an array.');
+  }
+  if (raw.length > 10) {
+    throw new Error('Manifest field "cron" may contain at most 10 jobs.');
+  }
+  const seenNames = new Set<string>();
+  const jobs: AppCronJob[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const entry = raw[i];
+    if (!isPlainObject(entry)) {
+      throw new Error(`Manifest field "cron[${i}]" must be an object.`);
+    }
+    const name = assertString(entry.name, `cron[${i}].name`);
+    if (!CRON_NAME_REGEX.test(name)) {
+      throw new Error("cron name must match ^[a-z][a-z0-9-]{0,31}$");
+    }
+    if (seenNames.has(name)) {
+      throw new Error("cron job names must be unique within an app");
+    }
+    seenNames.add(name);
+
+    const onCalendar = assertString(entry.onCalendar, `cron[${i}].onCalendar`);
+    if (!ON_CALENDAR_REGEX.test(onCalendar)) {
+      throw new Error("onCalendar must be a safe systemd OnCalendar expression");
+    }
+
+    const jobPath = assertString(entry.path, `cron[${i}].path`);
+    if (!HTTP_PATH_REGEX.test(jobPath)) {
+      throw new Error("cron path must start with / and contain only URL-safe characters");
+    }
+
+    const rawMethod = entry.method === undefined ? "GET" : entry.method;
+    if (rawMethod !== "GET" && rawMethod !== "POST") {
+      throw new Error(`cron[${i}].method must be "GET" or "POST".`);
+    }
+
+    jobs.push({ name, onCalendar, path: jobPath, method: rawMethod });
+  }
+  return jobs;
+}
+
+function parseBaseFields(record: Record<string, unknown>): BaseAppManifest {
+  const name = assertString(record.name, "name");
+  if (!APP_NAME_REGEX.test(name)) {
+    throw new Error("app name must match ^[a-z][a-z0-9-]{1,31}$");
+  }
+
+  const domains = parseDomains(record.domains);
+
+  let publicPort: number | undefined;
+  if (record.publicPort !== undefined) {
+    if (
+      typeof record.publicPort !== "number" ||
+      !Number.isInteger(record.publicPort) ||
+      (record.publicPort !== 80 && (record.publicPort < 8080 || record.publicPort > 8099))
+    ) {
+      throw new Error("publicPort must be 80 or in the Ferron public app port range 8080-8099");
+    }
+    publicPort = record.publicPort;
+  }
+
+  let acmeEmail: string | undefined;
+  if (record.acmeEmail !== undefined) {
+    const trimmed = assertString(record.acmeEmail, "acmeEmail").trim();
+    if (!ACME_EMAIL_REGEX.test(trimmed)) {
+      throw new Error("acmeEmail must be a valid email address");
+    }
+    acmeEmail = trimmed;
+  }
+
+  const tls = record.tls === undefined ? undefined : assertBoolean(record.tls, "tls");
+  const flakeRef =
+    record.flakeRef === undefined ? undefined : assertNoControlChars(record.flakeRef, "flakeRef", 256);
+
+  const hasDomains = domains.length > 0;
+  const hasPublicPort = publicPort !== undefined;
+  if (!hasDomains && !hasPublicPort) {
+    throw new Error("specify at least one public domain or a publicPort (80 or 8080-8099)");
+  }
+  if (hasDomains && hasPublicPort) {
+    throw new Error(
+      "set either domains (HTTPS virtual host) or publicPort (direct IP:port HTTP), not both",
+    );
+  }
+  if (hasPublicPort && tls === true) {
+    throw new Error("automatic TLS requires a public domain; set tls=false when using publicPort");
+  }
+
+  return {
+    name,
+    domains,
+    ...(publicPort !== undefined ? { publicPort } : {}),
+    ...(acmeEmail !== undefined ? { acmeEmail } : {}),
+    ...(tls !== undefined ? { tls } : {}),
+    ...(flakeRef !== undefined ? { flakeRef } : {}),
+  };
+}
+
+export function validateAppManifest(raw: unknown): AppManifest {
+  if (!isPlainObject(raw)) {
+    throw new Error("Manifest must be a JSON object.");
+  }
+  const type = raw.type === undefined ? "service" : raw.type;
+  if (type !== "service" && type !== "static") {
+    throw new Error(`Unsupported manifest type "${String(type)}". Expected "service" or "static".`);
+  }
+
+  const base = parseBaseFields(raw);
+
+  if (type === "static") {
+    const root = raw.root === undefined ? "." : assertString(raw.root, "root");
+    if (!STATIC_ROOT_REGEX.test(root)) {
+      throw new Error("root must be '.' or a relative path without '..'");
+    }
+    return {
+      ...base,
+      type: "static",
+      root,
+    };
+  }
+
+  const exec = assertString(raw.exec, "exec");
+  if (!RELATIVE_PATH_REGEX.test(exec)) {
+    throw new Error("exec must be a relative path inside the Nix store package (no .. or leading /)");
+  }
+
+  let args: string[] = [];
+  if (raw.args !== undefined) {
+    if (!Array.isArray(raw.args)) {
+      throw new Error('Manifest field "args" must be an array of strings.');
+    }
+    if (raw.args.length > 64) {
+      throw new Error('Manifest field "args" may contain at most 64 entries.');
+    }
+    args = raw.args.map((entry, idx) => assertNoControlChars(entry, `args[${idx}]`, 512));
+  }
+
+  const port = assertIntegerInRange(raw.port, "port", 1024, 65535);
+  if (RESERVED_APP_PORTS.has(port)) {
+    throw new Error("port conflicts with a reserved Cloudtop host port (22, 80, 443, 3389, 3773, 9120)");
+  }
+
+  const healthcheckPath =
+    raw.healthcheckPath === undefined ? "/" : assertString(raw.healthcheckPath, "healthcheckPath");
+  if (!HTTP_PATH_REGEX.test(healthcheckPath)) {
+    throw new Error("healthcheckPath must start with / and contain only URL-safe characters");
+  }
+
+  const healthcheckTimeoutSeconds =
+    raw.healthcheckTimeoutSeconds === undefined
+      ? 45
+      : assertIntegerInRange(raw.healthcheckTimeoutSeconds, "healthcheckTimeoutSeconds", 5, 180);
+
+  let vaultSecret: string | undefined;
+  if (raw.vaultSecret !== undefined) {
+    const secretName = assertString(raw.vaultSecret, "vaultSecret");
+    if (!VAULT_SECRET_REGEX.test(secretName)) {
+      throw new Error("vaultSecret must follow app-<name>-env naming");
+    }
+    const expected = `app-${base.name}-env`;
+    if (secretName !== expected) {
+      throw new Error(
+        `vaultSecret must be "${expected}" for app "${base.name}" (cross-app secret access is forbidden)`,
+      );
+    }
+    vaultSecret = secretName;
+  }
+
+  const env: Record<string, string> = {};
+  if (raw.env !== undefined) {
+    if (!isPlainObject(raw.env)) {
+      throw new Error('Manifest field "env" must be an object mapping keys to strings.');
+    }
+    for (const [k, v] of Object.entries(raw.env)) {
+      if (!ENV_KEY_REGEX.test(k)) {
+        throw new Error(`env keys must match ^[A-Z_][A-Z0-9_]*$ (got "${k}")`);
+      }
+      env[k] = assertNoControlChars(v, `env.${k}`, 2048);
+    }
+  }
+
+  const memoryMax =
+    raw.memoryMax === undefined ? "512M" : assertString(raw.memoryMax, "memoryMax");
+  if (!MEMORY_MAX_REGEX.test(memoryMax)) {
+    throw new Error("memoryMax must look like 256M, 512M, or 2G");
+  }
+
+  const setCfConnectingIp =
+    raw.setCfConnectingIp === undefined
+      ? false
+      : assertBoolean(raw.setCfConnectingIp, "setCfConnectingIp");
+
+  let blockExternalPaths: string[] = [];
+  if (raw.blockExternalPaths !== undefined) {
+    if (!Array.isArray(raw.blockExternalPaths)) {
+      throw new Error('Manifest field "blockExternalPaths" must be an array of paths.');
+    }
+    if (raw.blockExternalPaths.length > 20) {
+      throw new Error('Manifest field "blockExternalPaths" may contain at most 20 entries.');
+    }
+    blockExternalPaths = raw.blockExternalPaths.map((entry, idx) => {
+      const p = assertString(entry, `blockExternalPaths[${idx}]`);
+      if (!HTTP_PATH_REGEX.test(p)) {
+        throw new Error("blockExternalPaths entries must start with /");
+      }
+      return p;
+    });
+  }
+
+  const cron = parseCronJobs(raw.cron);
+
+  return {
+    ...base,
+    type: "service",
+    exec,
+    args,
+    port,
+    healthcheckPath,
+    healthcheckTimeoutSeconds,
+    ...(vaultSecret !== undefined ? { vaultSecret } : {}),
+    env,
+    memoryMax,
+    setCfConnectingIp,
+    blockExternalPaths,
+    cron,
+  };
+}
 
 /**
  * Resolves a manifest that optionally declares an `environments` map (e.g. `preview` / `production`),
@@ -183,11 +360,10 @@ export function resolveAppManifestForEnvironment(
   raw: unknown,
   environmentName?: string,
 ): AppManifest {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+  if (!isPlainObject(raw)) {
     return validateAppManifest(raw);
   }
-  const record = raw as Record<string, unknown>;
-  const { environments, ...baseFields } = record;
+  const { environments, ...baseFields } = raw;
 
   if (!environmentName) {
     return validateAppManifest(baseFields);
@@ -200,38 +376,31 @@ export function resolveAppManifestForEnvironment(
   if (environments === undefined) {
     return validateAppManifest(baseFields);
   }
-  if (typeof environments !== "object" || environments === null || Array.isArray(environments)) {
-    throw new Error(`Manifest "environments" must be an object mapping environment names to overrides.`);
+  if (!isPlainObject(environments)) {
+    throw new Error('Manifest "environments" must be an object mapping environment names to overrides.');
   }
 
-  const envMap = environments as Record<string, unknown>;
-  if (!(environmentName in envMap)) {
+  if (!(environmentName in environments)) {
     throw new Error(
-      `Environment "${environmentName}" is not defined in manifest "environments" (available: ${Object.keys(envMap).join(", ") || "none"}).`,
+      `Environment "${environmentName}" is not defined in manifest "environments" (available: ${Object.keys(environments).join(", ") || "none"}).`,
     );
   }
 
-  const override = envMap[environmentName];
-  if (typeof override !== "object" || override === null || Array.isArray(override)) {
+  const override = environments[environmentName];
+  if (!isPlainObject(override)) {
     throw new Error(`Manifest override for environment "${environmentName}" must be an object.`);
   }
 
-  const overrideRec = override as Record<string, unknown>;
   const mergedEnv =
-    typeof baseFields.env === "object" &&
-    baseFields.env !== null &&
-    !Array.isArray(baseFields.env) &&
-    typeof overrideRec.env === "object" &&
-    overrideRec.env !== null &&
-    !Array.isArray(overrideRec.env)
-      ? { ...(baseFields.env as Record<string, unknown>), ...(overrideRec.env as Record<string, unknown>) }
-      : overrideRec.env !== undefined
-        ? overrideRec.env
+    isPlainObject(baseFields.env) && isPlainObject(override.env)
+      ? { ...baseFields.env, ...override.env }
+      : override.env !== undefined
+        ? override.env
         : baseFields.env;
 
   const merged: Record<string, unknown> = {
     ...baseFields,
-    ...overrideRec,
+    ...override,
     ...(mergedEnv !== undefined ? { env: mergedEnv } : {}),
   };
 
@@ -258,12 +427,34 @@ export type ParsedSshGateCommand =
 
 const FORBIDDEN_SHELL_CHARS = /[;&|`$()<>\\'"\r\n\0\t]/;
 
+function assertAllowedAppScope(appName: string, allowedApps?: ReadonlySet<string>): void {
+  if (allowedApps && allowedApps.size > 0 && !allowedApps.has(appName)) {
+    throw new Error(`SSH deploy key is not authorized for app "${appName}".`);
+  }
+}
+
+export function parseAllowedAppsEnv(raw: string | undefined): ReadonlySet<string> | undefined {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return undefined;
+  const set = new Set<string>();
+  for (const part of trimmed.split(",")) {
+    const name = part.trim();
+    if (!name) continue;
+    set.add(validateAppName(name));
+  }
+  return set.size > 0 ? set : undefined;
+}
+
 /**
  * Strictly validates SSH_ORIGINAL_COMMAND for the restricted `appdeploy` SSH account.
  * Allows ONLY `nix-store --serve --write` (for `nix copy`) and the exact `cloudtop-app-deploy`
- * subcommands needed by CI.
+ * subcommands needed by CI. When `allowedApps` is provided (e.g. via authorized_keys
+ * `environment="CLOUDTOP_ALLOWED_APPS=..."`), restricts app-targeting commands to that allowlist.
  */
-export function validateSshGateCommand(originalCommand: string | undefined): ParsedSshGateCommand {
+export function validateSshGateCommand(
+  originalCommand: string | undefined,
+  allowedApps?: ReadonlySet<string>,
+): ParsedSshGateCommand {
   const trimmed = (originalCommand ?? "").trim();
   if (!trimmed) {
     throw new Error("Interactive shell access is disabled for appdeploy.");
@@ -283,16 +474,23 @@ export function validateSshGateCommand(originalCommand: string | undefined): Par
   }
 
   if (tokens[0] !== "cloudtop-app-deploy") {
-    throw new Error(`Unauthorized command "${tokens[0]}". Only nix-store --serve --write and cloudtop-app-deploy are allowed.`);
+    throw new Error(
+      `Unauthorized command "${tokens[0]}". Only nix-store --serve --write and cloudtop-app-deploy are allowed.`,
+    );
   }
 
+  const isScoped = allowedApps !== undefined && allowedApps.size > 0;
   const sub = tokens[1];
+
   if (sub === "deploy") {
     // cloudtop-app-deploy deploy <name> <storePath> --manifest-stdin [--refresh-secrets]
     if (tokens.length < 5 || tokens.length > 6) {
-      throw new Error("Usage: cloudtop-app-deploy deploy <name> <storePath> --manifest-stdin [--refresh-secrets]");
+      throw new Error(
+        "Usage: cloudtop-app-deploy deploy <name> <storePath> --manifest-stdin [--refresh-secrets]",
+      );
     }
     const name = validateAppName(tokens[2]!);
+    assertAllowedAppScope(name, allowedApps);
     const storePath = validateStorePath(tokens[3]!);
     if (tokens[4] !== "--manifest-stdin") {
       throw new Error("Remote deploy must pass --manifest-stdin.");
@@ -313,20 +511,30 @@ export function validateSshGateCommand(originalCommand: string | undefined): Par
     if (tokens.length !== 3) {
       throw new Error(`Usage: cloudtop-app-deploy ${sub} <name>`);
     }
-    return { kind: "app-deploy", args: [sub, validateAppName(tokens[2]!)] };
+    const name = validateAppName(tokens[2]!);
+    assertAllowedAppScope(name, allowedApps);
+    return { kind: "app-deploy", args: [sub, name] };
   }
 
   if (sub === "status") {
     if (tokens.length === 2) {
+      if (isScoped) {
+        throw new Error("Scoped SSH deploy keys must specify an app name for status.");
+      }
       return { kind: "app-deploy", args: ["status"] };
     }
     if (tokens.length === 3) {
-      return { kind: "app-deploy", args: ["status", validateAppName(tokens[2]!)] };
+      const name = validateAppName(tokens[2]!);
+      assertAllowedAppScope(name, allowedApps);
+      return { kind: "app-deploy", args: ["status", name] };
     }
     throw new Error("Usage: cloudtop-app-deploy status [name]");
   }
 
   if (sub === "list" && tokens.length === 2) {
+    if (isScoped) {
+      throw new Error("Scoped SSH deploy keys cannot list all apps.");
+    }
     return { kind: "app-deploy", args: ["list"] };
   }
 
@@ -341,7 +549,9 @@ export function validateSshGateCommand(originalCommand: string | undefined): Par
     if (tokens.length !== 3) {
       throw new Error("Usage: cloudtop-app-deploy current-path <name>");
     }
-    return { kind: "app-deploy", args: ["current-path", validateAppName(tokens[2]!)] };
+    const name = validateAppName(tokens[2]!);
+    assertAllowedAppScope(name, allowedApps);
+    return { kind: "app-deploy", args: ["current-path", name] };
   }
 
   throw new Error(`Unauthorized cloudtop-app-deploy subcommand "${sub ?? ""}".`);
@@ -388,18 +598,18 @@ export function formatSystemdEnv(key: string, value: string): string {
   if (/[\r\n\0]/.test(value)) {
     throw new Error(`Environment variable "${key}" must not contain newlines or NUL bytes.`);
   }
-  const escaped = value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const escaped = value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%");
   return `Environment="${key}=${escaped}"`;
 }
 
-function formatSystemdExecArg(arg: string): string {
+export function formatSystemdExecArg(arg: string): string {
   if (/[\r\n\0]/.test(arg)) {
     throw new Error("ExecStart arguments must not contain newlines or NUL bytes.");
   }
   if (/^[A-Za-z0-9._/:=@+-]+$/.test(arg)) {
     return arg;
   }
-  const escaped = arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const escaped = arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%");
   return `"${escaped}"`;
 }
 
@@ -471,12 +681,24 @@ export function renderSystemdServiceUnit(
     "TimeoutStopSec=20s",
     "NoNewPrivileges=yes",
     "PrivateTmp=yes",
+    "PrivateDevices=yes",
+    "PrivatePIDs=yes",
+    "PrivateIPC=yes",
+    "ProtectProc=invisible",
+    "ProcSubset=pid",
     "ProtectSystem=strict",
     "ProtectHome=yes",
+    "ProtectClock=yes",
+    "ProtectKernelLogs=yes",
     "ProtectKernelTunables=yes",
     "ProtectKernelModules=yes",
     "ProtectControlGroups=yes",
     "RestrictSUIDSGID=yes",
+    "RestrictRealtime=yes",
+    "LockPersonality=yes",
+    "RestrictNamespaces=yes",
+    "CapabilityBoundingSet=",
+    "SystemCallArchitectures=native",
     `TemporaryFileSystem=${paths.appsRoot}:size=1M`,
     `BindPaths=${stateDir}`,
     "InaccessiblePaths=/data/ferron /data/komodo",
@@ -501,11 +723,23 @@ export function renderCronUnits(
     "",
     "[Service]",
     "Type=oneshot",
+    "DynamicUser=yes",
     `ExecStart=/run/current-system/sw/bin/curl -fsS --max-time 120 -X ${job.method} ${formatSystemdExecArg(targetUrl)}`,
     "NoNewPrivileges=yes",
     "PrivateTmp=yes",
+    "PrivateDevices=yes",
     "ProtectSystem=strict",
     "ProtectHome=yes",
+    "ProtectKernelTunables=yes",
+    "ProtectKernelModules=yes",
+    "ProtectControlGroups=yes",
+    "LockPersonality=yes",
+    "RestrictNamespaces=yes",
+    "CapabilityBoundingSet=",
+    "SystemCallArchitectures=native",
+    "IPAddressDeny=any",
+    "IPAddressAllow=127.0.0.1/32",
+    "IPAddressAllow=::1/128",
     "",
   ].join("\n");
 
@@ -638,14 +872,63 @@ function updateSymlinkAtomically(linkPath: string, target: string): void {
   fs.renameSync(tmpLink, linkPath);
 }
 
-function resolveInsideStorePath(storePath: string, relPath: string): string {
+function isInsideRoot(rootDir: string, candidate: string): boolean {
+  return candidate === rootDir || candidate.startsWith(`${rootDir}${path.sep}`);
+}
+
+export function resolveInsideStorePath(storePath: string, relPath: string): string {
   const resolvedStore = fs.realpathSync(storePath);
   const candidate = path.resolve(resolvedStore, relPath);
   const realCandidate = fs.realpathSync(candidate);
-  if (realCandidate !== resolvedStore && !realCandidate.startsWith(`${resolvedStore}${path.sep}`)) {
+  if (!isInsideRoot(resolvedStore, realCandidate)) {
     throw new Error(`Path "${relPath}" escapes Nix store closure "${storePath}".`);
   }
   return realCandidate;
+}
+
+/**
+ * Recursively verifies that no symlink inside a static app's web root escapes the closure
+ * (prevents Ferron from serving host files such as /data/ferron/acme TLS private keys).
+ */
+export function assertNoEscapingSymlinks(storePath: string, rootDir: string): void {
+  const resolvedStore = fs.realpathSync(storePath);
+  const resolvedRoot = fs.realpathSync(rootDir);
+  if (!isInsideRoot(resolvedStore, resolvedRoot)) {
+    throw new Error(`Static root "${rootDir}" escapes Nix store closure "${storePath}".`);
+  }
+
+  const visitedDirs = new Set<string>([resolvedRoot]);
+  const stack: string[] = [resolvedRoot];
+
+  while (stack.length > 0) {
+    const dir = stack.pop()!;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        let targetReal: string;
+        try {
+          targetReal = fs.realpathSync(fullPath);
+        } catch {
+          throw new Error(`Dangling or unreadable symlink "${fullPath}" inside static closure.`);
+        }
+        if (!isInsideRoot(resolvedStore, targetReal)) {
+          throw new Error(
+            `Symlink "${fullPath}" resolves outside Nix store closure "${storePath}" (-> "${targetReal}").`,
+          );
+        }
+        const stat = fs.statSync(targetReal);
+        if (stat.isDirectory() && !visitedDirs.has(targetReal)) {
+          visitedDirs.add(targetReal);
+          stack.push(targetReal);
+        }
+      } else if (entry.isDirectory()) {
+        if (!visitedDirs.has(fullPath)) {
+          visitedDirs.add(fullPath);
+          stack.push(fullPath);
+        }
+      }
+    }
+  }
 }
 
 function loadExistingManifests(paths: RuntimePaths): AppManifest[] {
@@ -822,7 +1105,8 @@ async function deployApp(
     const resolvedExec = resolveInsideStorePath(storePath, manifest.exec);
     fs.accessSync(resolvedExec, fs.constants.X_OK);
   } else {
-    resolveInsideStorePath(storePath, manifest.root);
+    const resolvedRoot = resolveInsideStorePath(storePath, manifest.root);
+    assertNoEscapingSymlinks(storePath, resolvedRoot);
   }
 
   const existingManifests = loadExistingManifests(paths);
@@ -850,7 +1134,7 @@ async function deployApp(
   const gcPrevious = path.join(paths.gcrootsDir, `${name}-previous`);
 
   let hadPrevious = false;
-  let previousStorePath = readSymlinkTarget(currentLink);
+  const previousStorePath = readSymlinkTarget(currentLink);
   let previousManifest: AppManifest | undefined;
 
   if (previousStorePath && fs.existsSync(manifestFile)) {
@@ -1016,7 +1300,8 @@ function printStatus(paths: RuntimePaths, filterName?: string): void {
 }
 
 async function runSshGate(): Promise<void> {
-  const parsed = validateSshGateCommand(process.env.SSH_ORIGINAL_COMMAND);
+  const allowedApps = parseAllowedAppsEnv(process.env.CLOUDTOP_ALLOWED_APPS);
+  const parsed = validateSshGateCommand(process.env.SSH_ORIGINAL_COMMAND, allowedApps);
   const cmd =
     parsed.kind === "nix-store-serve"
       ? ["/run/current-system/sw/bin/nix-store", "--serve", "--write"]

@@ -1,23 +1,21 @@
 { config, lib, pkgs, pkgsUnstable, ... }:
 
 let
-  repoDir = "/var/lib/cloudtop/repo";
   bunBin = "${pkgsUnstable.bun or pkgs.bun}/bin/bun";
+  # Zero-dependency TypeScript deployer & SSH gate baked immutably into /nix/store.
+  # Never reads the mutable git checkout or node_modules at runtime (survives UMask=0077 & rolls back with NixOS).
+  appDeployScript = ../scripts/cloudtop-app-deploy.ts;
 
   cloudtopAppDeploy = pkgs.writeShellScriptBin "cloudtop-app-deploy" ''
     set -euo pipefail
     export PATH="${lib.makeBinPath [ pkgs.coreutils pkgs.systemd pkgs.curl pkgs.nix (pkgsUnstable.bun or pkgs.bun) ]}:/run/current-system/sw/bin"
-    if [ ! -f "${repoDir}/scripts/src/cloudtop-app-deploy.ts" ]; then
-      echo "ERROR: ${repoDir}/scripts/src/cloudtop-app-deploy.ts not found (run cloudtop-nixos-sync first)." >&2
-      exit 1
-    fi
-    exec ${bunBin} run "${repoDir}/scripts/src/cloudtop-app-deploy.ts" "$@"
+    exec ${bunBin} run "${appDeployScript}" "$@"
   '';
 
   cloudtopAppSshGate = pkgs.writeShellScriptBin "cloudtop-app-ssh-gate" ''
     set -euo pipefail
     export PATH="${lib.makeBinPath [ pkgs.coreutils pkgs.nix (pkgsUnstable.bun or pkgs.bun) ]}:/run/wrappers/bin:/run/current-system/sw/bin"
-    exec ${bunBin} run "${repoDir}/scripts/src/cloudtop-app-deploy.ts" --ssh-gate
+    exec ${bunBin} run "${appDeployScript}" --ssh-gate
   '';
 in
 {
@@ -88,6 +86,55 @@ in
     }
   ];
 
+  # Host-level egress firewall for public apps, Ferron, and the restricted CI deploy user:
+  # 1. Block OCI Instance Metadata Service (169.254.169.254:80 and all non-DNS link-local traffic)
+  #    so compromised apps or proxy processes cannot steal Instance Principal credentials / Vault secrets,
+  #    while preserving OCI VCN DNS (169.254.169.254 UDP/TCP port 53).
+  # 2. Block outbound TCP SYN on loopback (IPv4 + IPv6) for `cloudtop-apps` and `appdeploy` so
+  #    compromised apps cannot reach host-private localhost services (T3 Code :3773, Komodo :9120,
+  #    XRDP :3389, cloudflared, sshd :22) or sibling apps' internal endpoints.
+  networking.firewall = {
+    extraCommands = ''
+      iptables -N CLOUDTOP-APP-OUTPUT 2>/dev/null || true
+      iptables -F CLOUDTOP-APP-OUTPUT
+
+      for uid in cloudtop-apps ferron appdeploy; do
+        if ${pkgs.coreutils}/bin/id -u "$uid" >/dev/null 2>&1; then
+          iptables -A CLOUDTOP-APP-OUTPUT -m owner --uid-owner "$uid" -d 169.254.169.254/32 -p udp --dport 53 -j RETURN
+          iptables -A CLOUDTOP-APP-OUTPUT -m owner --uid-owner "$uid" -d 169.254.169.254/32 -p tcp --dport 53 -j RETURN
+          iptables -A CLOUDTOP-APP-OUTPUT -m owner --uid-owner "$uid" -d 169.254.0.0/16 -j REJECT --reject-with icmp-net-prohibited
+        fi
+      done
+
+      for uid in cloudtop-apps appdeploy; do
+        if ${pkgs.coreutils}/bin/id -u "$uid" >/dev/null 2>&1; then
+          iptables -A CLOUDTOP-APP-OUTPUT -o lo -m owner --uid-owner "$uid" -p tcp --syn -j REJECT --reject-with tcp-reset
+        fi
+      done
+
+      iptables -C OUTPUT -j CLOUDTOP-APP-OUTPUT 2>/dev/null || iptables -I OUTPUT 1 -j CLOUDTOP-APP-OUTPUT
+
+      ip6tables -N CLOUDTOP-APP-OUTPUT 2>/dev/null || true
+      ip6tables -F CLOUDTOP-APP-OUTPUT
+
+      for uid in cloudtop-apps appdeploy; do
+        if ${pkgs.coreutils}/bin/id -u "$uid" >/dev/null 2>&1; then
+          ip6tables -A CLOUDTOP-APP-OUTPUT -o lo -m owner --uid-owner "$uid" -p tcp --syn -j REJECT --reject-with tcp-reset
+        fi
+      done
+
+      ip6tables -C OUTPUT -j CLOUDTOP-APP-OUTPUT 2>/dev/null || ip6tables -I OUTPUT 1 -j CLOUDTOP-APP-OUTPUT
+    '';
+    extraStopCommands = ''
+      iptables -D OUTPUT -j CLOUDTOP-APP-OUTPUT 2>/dev/null || true
+      iptables -F CLOUDTOP-APP-OUTPUT 2>/dev/null || true
+      iptables -X CLOUDTOP-APP-OUTPUT 2>/dev/null || true
+      ip6tables -D OUTPUT -j CLOUDTOP-APP-OUTPUT 2>/dev/null || true
+      ip6tables -F CLOUDTOP-APP-OUTPUT 2>/dev/null || true
+      ip6tables -X CLOUDTOP-APP-OUTPUT 2>/dev/null || true
+    '';
+  };
+
   # Rehydrate dynamic app runtime units in /run/systemd/system/ after reboot.
   # Idempotent: if an app's runtime unit is already active with identical config, it is NOT restarted.
   systemd.services.cloudtop-apps-restore = {
@@ -101,7 +148,6 @@ in
     wantedBy = [ "multi-user.target" ];
     unitConfig = {
       RequiresMountsFor = "/data";
-      ConditionPathExists = "${repoDir}/scripts/src/cloudtop-app-deploy.ts";
     };
     serviceConfig = {
       Type = "oneshot";

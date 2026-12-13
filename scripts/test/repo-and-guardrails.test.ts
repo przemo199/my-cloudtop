@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   buildBootstrapCloudInitUserData,
@@ -22,7 +23,11 @@ import {
 import { selectAvailableAdIndex } from "../src/check-a1-ready.ts";
 import { shouldMaskEnvKey, shouldMaskEnvValue } from "../src/ci-export-sops.ts";
 import {
+  assertNoEscapingSymlinks,
   checkAppCollisions,
+  formatSystemdEnv,
+  formatSystemdExecArg,
+  parseAllowedAppsEnv,
   renderCronUnits,
   renderFerronSiteKdl,
   renderSystemdServiceUnit,
@@ -30,7 +35,7 @@ import {
   validateAppManifest,
   validateSshGateCommand,
   validateStorePath,
-} from "../src/cloudtop-app-deploy.ts";
+} from "../../nixos/scripts/cloudtop-app-deploy.ts";
 import { createOciRuntimeContext, normalizeOciAuthEnv } from "../src/oci-auth.ts";
 import {
   parseAppSecretName,
@@ -662,7 +667,7 @@ describe("allowlist-first .gitignore safety", () => {
       "nixos/modules/apps-deploy.nix",
       "nixos/modules/hardware-oci.nix",
       "nixos/modules/dev-toolchains.nix",
-      "scripts/src/cloudtop-app-deploy.ts",
+      "nixos/scripts/cloudtop-app-deploy.ts",
       "scripts/src/doctor.ts",
       "scripts/src/oci-auth.ts",
       "scripts/src/setup.ts",
@@ -1056,13 +1061,32 @@ describe("decoupled NixOS app deployment, Ferron proxy & Vault app secrets", () 
     expect(unit).toContain("BindPaths=/data/apps/tourist-app/state");
     expect(unit).toContain("InaccessiblePaths=/data/ferron /data/komodo");
     expect(unit).toContain("ProtectSystem=strict");
+    expect(unit).toContain("PrivatePIDs=yes");
+    expect(unit).toContain("PrivateIPC=yes");
+    expect(unit).toContain("ProtectProc=invisible");
+    expect(unit).toContain("ProcSubset=pid");
+    expect(unit).toContain("LockPersonality=yes");
+    expect(unit).toContain("RestrictNamespaces=yes");
+    expect(unit).toContain("CapabilityBoundingSet=");
+    expect(unit).toContain("SystemCallArchitectures=native");
     expect(unit).toContain("MemoryMax=1024M");
     expect(unit).toContain(`ExecStart=${VALID_STORE}/bin/tourist-app`);
+
+    // Systemd % specifier escaping in env and args
+    expect(formatSystemdEnv("CALLBACK", "https://example.com/%20%u")).toBe(
+      'Environment="CALLBACK=https://example.com/%%20%%u"',
+    );
+    expect(formatSystemdExecArg("http://127.0.0.1:4100/test?q=%20")).toBe(
+      '"http://127.0.0.1:4100/test?q=%%20"',
+    );
 
     const cron = renderCronUnits(manifest, manifest.cron[0]!);
     expect(cron.serviceName).toBe("cloudtop-app-tourist-app-cron-daily-jobs.service");
     expect(cron.timerName).toBe("cloudtop-app-tourist-app-cron-daily-jobs.timer");
     expect(cron.timerUnit).toContain("OnCalendar=*-*-* 02:00:00 UTC");
+    expect(cron.serviceUnit).toContain("DynamicUser=yes");
+    expect(cron.serviceUnit).toContain("IPAddressDeny=any");
+    expect(cron.serviceUnit).toContain("IPAddressAllow=127.0.0.1/32");
     expect(cron.serviceUnit).toContain(
       "http://127.0.0.1:4100/cdn-cgi/handler/scheduled?cron=0+2+*+*+*",
     );
@@ -1115,22 +1139,112 @@ describe("decoupled NixOS app deployment, Ferron proxy & Vault app secrets", () 
     expect(ferronNix).toContain('ConditionPathExistsGlob = "/data/apps/.ferron/sites/*.kdl"');
     expect(ferronNix).toContain("kill -HUP $MAINPID");
     expect(ferronNix).toContain("CAP_NET_BIND_SERVICE");
+    expect(ferronNix).toContain('ProtectProc = "invisible"');
+    expect(ferronNix).toContain("LockPersonality = true");
+    expect(ferronNix).toContain("RestrictNamespaces = true");
 
     const appsDeployNix = fs.readFileSync(
       path.join(REPO_ROOT, "nixos/modules/apps-deploy.nix"),
       "utf8",
     );
+    expect(appsDeployNix).toContain("appDeployScript = ../scripts/cloudtop-app-deploy.ts;");
+    expect(appsDeployNix).not.toContain("/var/lib/cloudtop/repo");
     expect(appsDeployNix).toContain("Match User appdeploy");
     expect(appsDeployNix).toContain("ForceCommand /run/current-system/sw/bin/cloudtop-app-ssh-gate");
     expect(appsDeployNix).toContain("AllowTcpForwarding no");
     expect(appsDeployNix).toContain('command = "/run/current-system/sw/bin/cloudtop-app-deploy"');
     expect(appsDeployNix).toContain("/nix/var/nix/gcroots/cloudtop-apps");
+    expect(appsDeployNix).toContain("CLOUDTOP-APP-OUTPUT");
+    expect(appsDeployNix).toContain("-d 169.254.169.254/32 -p udp --dport 53 -j RETURN");
+    expect(appsDeployNix).toContain("-d 169.254.0.0/16 -j REJECT");
+    expect(appsDeployNix).toContain("-o lo -m owner --uid-owner");
+    expect(appsDeployNix).toContain("ip6tables -A CLOUDTOP-APP-OUTPUT");
+
+    // Deployer script must stay strictly zero-dependency (only node:* builtins) so Nix store execution never touches node_modules
+    const deployerSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "nixos/scripts/cloudtop-app-deploy.ts"),
+      "utf8",
+    );
+    const imports = [...deployerSrc.matchAll(/^\s*import\s+.*?from\s+["']([^"']+)["']/gm)].map(
+      (m) => m[1]!,
+    );
+    expect(imports.length).toBeGreaterThan(0);
+    for (const spec of imports) {
+      expect(spec, `cloudtop-app-deploy.ts must only import node:* builtins (got "${spec}")`).toMatch(
+        /^node:/,
+      );
+    }
+
+    // Reusable deploy workflow must never stage SSH deploy keys before untrusted pre_build_command runs
+    const reusableWf = fs.readFileSync(
+      path.join(REPO_ROOT, ".github/workflows/reusable-deploy-app.yml"),
+      "utf8",
+    );
+    expect(reusableWf).not.toContain("Prepare ephemeral SSH credentials");
+    expect(reusableWf).toContain("trap 'rm -f \"$KEY_FILE\" \"$KNOWN_HOSTS\"' EXIT");
 
     const hardwareNix = fs.readFileSync(
       path.join(REPO_ROOT, "nixos/modules/hardware-oci.nix"),
       "utf8",
     );
     expect(hardwareNix).toContain("d /run/cloudtop-secrets 0711 root root -");
+  });
+
+  test("enforces optional per-app SSH key scoping and blocks escaping symlinks in static apps", () => {
+    const allowed = parseAllowedAppsEnv("tourist-app-preview");
+    expect(allowed).toBeDefined();
+    expect(
+      validateSshGateCommand(
+        `cloudtop-app-deploy deploy tourist-app-preview ${VALID_STORE} --manifest-stdin`,
+        allowed,
+      ),
+    ).toEqual({
+      kind: "app-deploy",
+      args: ["deploy", "tourist-app-preview", VALID_STORE, "--manifest-stdin"],
+    });
+    expect(() =>
+      validateSshGateCommand(
+        `cloudtop-app-deploy deploy tourist-app ${VALID_STORE} --manifest-stdin`,
+        allowed,
+      ),
+    ).toThrow(/not authorized for app/);
+    expect(() => validateSshGateCommand("cloudtop-app-deploy list", allowed)).toThrow(
+      /cannot list all apps/,
+    );
+
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "cloudtop-symlink-test-"));
+    try {
+      const storeDir = path.join(tmpBase, "closure");
+      const webRoot = path.join(storeDir, "dist");
+      const outsideFile = path.join(tmpBase, "secret.txt");
+      fs.mkdirSync(webRoot, { recursive: true });
+      fs.writeFileSync(path.join(webRoot, "index.html"), "<h1>ok</h1>");
+      fs.writeFileSync(outsideFile, "TOP_SECRET");
+
+      expect(() => assertNoEscapingSymlinks(storeDir, webRoot)).not.toThrow();
+
+      const insideLink = path.join(webRoot, "alias.html");
+      try {
+        fs.symlinkSync(path.join(webRoot, "index.html"), insideLink);
+      } catch {
+        // Windows environments without Developer Mode may disallow symlink creation; skip symlink-creation sub-checks
+        return;
+      }
+      expect(() => assertNoEscapingSymlinks(storeDir, webRoot)).not.toThrow();
+
+      const escapeLink = path.join(webRoot, "leak.txt");
+      fs.symlinkSync(outsideFile, escapeLink);
+      expect(() => assertNoEscapingSymlinks(storeDir, webRoot)).toThrow(
+        /resolves outside Nix store closure/,
+      );
+      fs.unlinkSync(escapeLink);
+
+      const danglingLink = path.join(webRoot, "broken.txt");
+      fs.symlinkSync(path.join(tmpBase, "does-not-exist"), danglingLink);
+      expect(() => assertNoEscapingSymlinks(storeDir, webRoot)).toThrow(/Dangling or unreadable/);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
   });
 
   test("resolves multi-environment preview/production manifests with isolated ports, secrets, and blocked paths", () => {

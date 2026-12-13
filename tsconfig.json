@@ -16,6 +16,7 @@
   },
   "include": [
     "infra/**/*.ts",
+    "nixos/scripts/**/*.ts",
     "scripts/**/*.ts"
   ],
   "exclude": [
