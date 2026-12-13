@@ -21,7 +21,21 @@ import {
 } from "../src/bootstrap-state-bucket.ts";
 import { selectAvailableAdIndex } from "../src/check-a1-ready.ts";
 import { shouldMaskEnvKey, shouldMaskEnvValue } from "../src/ci-export-sops.ts";
+import {
+  checkAppCollisions,
+  renderCronUnits,
+  renderFerronSiteKdl,
+  renderSystemdServiceUnit,
+  resolveAppManifestForEnvironment,
+  validateAppManifest,
+  validateSshGateCommand,
+  validateStorePath,
+} from "../src/cloudtop-app-deploy.ts";
 import { createOciRuntimeContext, normalizeOciAuthEnv } from "../src/oci-auth.ts";
+import {
+  parseAppSecretName,
+  sanitizeAuthorizedKeysContent,
+} from "../src/oci-vault-sync.ts";
 import {
   formatDotEnv,
   parseOciConfigSnippet,
@@ -35,6 +49,10 @@ import {
   parseDotEnv,
 } from "../src/sops-env.ts";
 import { renderSshConfigBlock, upsertSshConfigBlock } from "../src/ssh-config.ts";
+import {
+  buildAppSecretEnvContent,
+  parseVaultAppArgs,
+} from "../src/vault-app.ts";
 import {
   buildKomodoEnvContent,
   buildResticEnvContent,
@@ -74,6 +92,8 @@ describe("infra config guardrails", () => {
     expect(cfg.enableInstance).toBe(false);
     expect(cfg.keepCustomImage).toBe(true);
     expect(cfg.protectCritical).toBe(true);
+    expect(cfg.exposeWeb).toBe(false);
+    expect(cfg.exposeAppPorts).toBe(false);
     expect(cfg.assetsBucketName).toBe("my-cloudtop-assets");
 
     const postLaunch = loadInfraConfig({
@@ -81,10 +101,14 @@ describe("infra config guardrails", () => {
       CLOUDTOP_USE_CUSTOM_IMAGE: "true",
       CLOUDTOP_ENABLE_INSTANCE: "true",
       CLOUDTOP_KEEP_CUSTOM_IMAGE: "false",
+      CLOUDTOP_EXPOSE_WEB: "true",
+      CLOUDTOP_EXPOSE_APP_PORTS: "true",
     });
     expect(postLaunch.useCustomImage).toBe(true);
     expect(postLaunch.enableInstance).toBe(true);
     expect(postLaunch.keepCustomImage).toBe(false);
+    expect(postLaunch.exposeWeb).toBe(true);
+    expect(postLaunch.exposeAppPorts).toBe(true);
   });
 
   test("selects Always Free Ubuntu 24.04 Minimal ARM64 image and validates bootstrap SSH key", () => {
@@ -634,20 +658,28 @@ describe("allowlist-first .gitignore safety", () => {
       "infra/Pulumi.yaml",
       "nixos/flake.nix",
       "nixos/modules/disko-oci.nix",
+      "nixos/modules/ferron.nix",
+      "nixos/modules/apps-deploy.nix",
       "nixos/modules/hardware-oci.nix",
       "nixos/modules/dev-toolchains.nix",
+      "scripts/src/cloudtop-app-deploy.ts",
       "scripts/src/doctor.ts",
       "scripts/src/oci-auth.ts",
       "scripts/src/setup.ts",
       "scripts/src/sops-env.ts",
+      "scripts/src/vault-app.ts",
       "scripts/src/vault-bootstrap.ts",
       "scripts/src/ssh-config.ts",
       "scripts/src/vm-install-nixos.ts",
       ".github/workflows/infra.yml",
       ".github/workflows/bootstrap-deploy.yml",
       ".github/workflows/retry-launch-vm.yml",
+      ".github/workflows/reusable-deploy-app.yml",
       ".github/actions/setup-pulumi-sops/action.yml",
       ".github/actions/build-upload-nixos-image/action.yml",
+      "templates/nix-app/flake.nix",
+      "templates/nix-app/cloudtop-app.json",
+      "templates/nix-app/deploy-cloudtop.yml",
     ];
     for (const p of mustTrack) {
       expect(isIgnored(p), `expected "${p}" NOT to be ignored`).toBe(false);
@@ -747,6 +779,7 @@ describe("security hardening & supply-chain guardrails", () => {
       ".github/workflows/build-nixos-image.yml",
       ".github/workflows/bootstrap-deploy.yml",
       ".github/workflows/retry-launch-vm.yml",
+      ".github/workflows/reusable-deploy-app.yml",
       ".github/actions/setup-pulumi-sops/action.yml",
       ".github/actions/build-upload-nixos-image/action.yml",
     ];
@@ -839,5 +872,413 @@ describe("security hardening & supply-chain guardrails", () => {
         0,
       ),
     ).toBeNull();
+  });
+});
+
+describe("decoupled NixOS app deployment, Ferron proxy & Vault app secrets", () => {
+  const VALID_STORE = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-tourist-app-0.1.0";
+
+  test("validates service and static manifests while blocking reserved ports, KDL injection, and cross-app secrets", () => {
+    const svc = validateAppManifest({
+      name: "tourist-app",
+      exec: "bin/tourist-app",
+      port: 4100,
+      domains: ["Tourist.Example.COM"],
+      healthcheckPath: "/en",
+      vaultSecret: "app-tourist-app-env",
+      setCfConnectingIp: true,
+      cron: [
+        {
+          name: "daily-jobs",
+          onCalendar: "*-*-* 02:00:00 UTC",
+          path: "/cdn-cgi/handler/scheduled?cron=0+2+*+*+*",
+        },
+      ],
+    });
+    expect(svc.type).toBe("service");
+    expect(svc.domains).toEqual(["tourist.example.com"]);
+
+    const stat = validateAppManifest({
+      name: "docs-site",
+      type: "static",
+      root: "dist",
+      domains: ["docs.example.com"],
+    });
+    expect(stat.type).toBe("static");
+
+    // Reserved Cloudtop ports must be blocked
+    expect(() =>
+      validateAppManifest({
+        name: "bad-port",
+        exec: "bin/app",
+        port: 9120,
+        domains: ["a.example.com"],
+      }),
+    ).toThrow(/reserved Cloudtop host port/);
+
+    // Cross-app or host secret theft must be blocked
+    expect(() =>
+      validateAppManifest({
+        name: "app-a",
+        exec: "bin/app",
+        port: 4101,
+        domains: ["a.example.com"],
+        vaultSecret: "app-app-b-env",
+      }),
+    ).toThrow(/cross-app secret access/);
+
+    expect(() =>
+      validateAppManifest({
+        name: "app-a",
+        exec: "bin/app",
+        port: 4101,
+        domains: ["a.example.com"],
+        vaultSecret: "komodo-env",
+      }),
+    ).toThrow();
+
+    // Domain KDL injection & path traversal must be blocked
+    expect(() =>
+      validateAppManifest({
+        name: "app-a",
+        exec: "bin/app",
+        port: 4101,
+        domains: ['evil.example.com" { root "/" }'],
+      }),
+    ).toThrow();
+
+    expect(() =>
+      validateAppManifest({
+        name: "app-a",
+        exec: "../bin/sh",
+        port: 4101,
+        domains: ["a.example.com"],
+      }),
+    ).toThrow();
+  });
+
+  test("detects port and domain collisions across distinct apps while allowing same-app redeploys", () => {
+    const appA = validateAppManifest({
+      name: "app-a",
+      exec: "bin/a",
+      port: 4100,
+      domains: ["a.example.com"],
+    });
+    const appBPortConflict = validateAppManifest({
+      name: "app-b",
+      exec: "bin/b",
+      port: 4100,
+      domains: ["b.example.com"],
+    });
+    const appBDomainConflict = validateAppManifest({
+      name: "app-b",
+      exec: "bin/b",
+      port: 4101,
+      domains: ["a.example.com"],
+    });
+
+    expect(() => checkAppCollisions(appA, [appA])).not.toThrow();
+    expect(() => checkAppCollisions(appBPortConflict, [appA])).toThrow(/Port collision/);
+    expect(() => checkAppCollisions(appBDomainConflict, [appA])).toThrow(/Domain collision/);
+  });
+
+  test("enforces strict SSH ForceCommand gate for appdeploy user", () => {
+    expect(validateSshGateCommand("nix-store --serve --write")).toEqual({
+      kind: "nix-store-serve",
+    });
+    expect(
+      validateSshGateCommand(
+        `cloudtop-app-deploy deploy tourist-app ${VALID_STORE} --manifest-stdin --refresh-secrets`,
+      ),
+    ).toEqual({
+      kind: "app-deploy",
+      args: ["deploy", "tourist-app", VALID_STORE, "--manifest-stdin", "--refresh-secrets"],
+    });
+    expect(validateSshGateCommand("cloudtop-app-deploy rollback tourist-app")).toEqual({
+      kind: "app-deploy",
+      args: ["rollback", "tourist-app"],
+    });
+    expect(validateSshGateCommand("cloudtop-app-deploy list")).toEqual({
+      kind: "app-deploy",
+      args: ["list"],
+    });
+    expect(validateSshGateCommand(`cloudtop-app-deploy has-path ${VALID_STORE}`)).toEqual({
+      kind: "app-deploy",
+      args: ["has-path", VALID_STORE],
+    });
+    expect(validateSshGateCommand("cloudtop-app-deploy current-path tourist-app-preview")).toEqual({
+      kind: "app-deploy",
+      args: ["current-path", "tourist-app-preview"],
+    });
+
+    // Reject shell injection, interactive shells, arbitrary binaries, and invalid store paths
+    expect(() => validateSshGateCommand("")).toThrow();
+    expect(() => validateSshGateCommand("bash")).toThrow();
+    expect(() => validateSshGateCommand("nix-store --serve --write; id")).toThrow();
+    expect(() =>
+      validateSshGateCommand(`cloudtop-app-deploy deploy tourist-app /tmp/evil --manifest-stdin`),
+    ).toThrow(/Invalid Nix store path/);
+    expect(() => validateSshGateCommand("cloudtop-app-deploy remove tourist-app --purge-state")).toThrow();
+    expect(() => validateStorePath("/nix/store/not-valid")).toThrow();
+  });
+
+  test("renders hardened /run/systemd/system units, cron timers, and verified Ferron 2.8 KDL configs", () => {
+    const manifest = validateAppManifest({
+      name: "tourist-app",
+      exec: "bin/tourist-app",
+      port: 4100,
+      domains: ["tourist.example.com", "www.tourist.example.com"],
+      acmeEmail: "ops@example.com",
+      healthcheckPath: "/en",
+      vaultSecret: "app-tourist-app-env",
+      setCfConnectingIp: true,
+      env: { NODE_ENV: "production" },
+      memoryMax: "1024M",
+      cron: [
+        {
+          name: "daily-jobs",
+          onCalendar: "*-*-* 02:00:00 UTC",
+          path: "/cdn-cgi/handler/scheduled?cron=0+2+*+*+*",
+        },
+      ],
+    });
+    if (manifest.type !== "service") throw new Error("expected service manifest");
+
+    const unit = renderSystemdServiceUnit(manifest, VALID_STORE);
+    expect(unit).toContain("in /run/systemd/system");
+    expect(unit).toContain("User=cloudtop-apps");
+    expect(unit).toContain("EnvironmentFile=-/run/cloudtop-secrets/apps/tourist-app.env");
+    expect(unit).toContain('Environment="PORT=4100"');
+    expect(unit).toContain('Environment="HOST=127.0.0.1"');
+    expect(unit).toContain('Environment="HOME=/data/apps/tourist-app/state"');
+    expect(unit).toContain('Environment="CLOUDTOP_APP_STATE_DIR=/data/apps/tourist-app/state"');
+    expect(unit).toContain("TemporaryFileSystem=/data/apps:size=1M");
+    expect(unit).toContain("BindPaths=/data/apps/tourist-app/state");
+    expect(unit).toContain("InaccessiblePaths=/data/ferron /data/komodo");
+    expect(unit).toContain("ProtectSystem=strict");
+    expect(unit).toContain("MemoryMax=1024M");
+    expect(unit).toContain(`ExecStart=${VALID_STORE}/bin/tourist-app`);
+
+    const cron = renderCronUnits(manifest, manifest.cron[0]!);
+    expect(cron.serviceName).toBe("cloudtop-app-tourist-app-cron-daily-jobs.service");
+    expect(cron.timerName).toBe("cloudtop-app-tourist-app-cron-daily-jobs.timer");
+    expect(cron.timerUnit).toContain("OnCalendar=*-*-* 02:00:00 UTC");
+    expect(cron.serviceUnit).toContain(
+      "http://127.0.0.1:4100/cdn-cgi/handler/scheduled?cron=0+2+*+*+*",
+    );
+
+    const kdl = renderFerronSiteKdl(manifest, "/data/apps/tourist-app/current");
+    expect(kdl).toContain('"tourist.example.com,www.tourist.example.com" {');
+    expect(kdl).toContain("auto_tls #true");
+    expect(kdl).toContain('auto_tls_cache "/data/ferron/acme"');
+    expect(kdl).toContain('auto_tls_challenge "http-01"');
+    expect(kdl).toContain('auto_tls_contact "ops@example.com"');
+    expect(kdl).toContain('status 404 regex="^/__scheduled([/?]|$)"');
+    expect(kdl).toContain('status 404 regex="^/cdn-cgi/handler/scheduled([/?]|$)"');
+    expect(kdl).toContain('proxy "http://127.0.0.1:4100"');
+    expect(kdl).toContain('proxy_request_header_replace "cf-connecting-ip" "{client_ip_canonical}"');
+  });
+
+  test("parses dynamic OCI Vault app secrets, rejects SSH authorized_keys option smuggling, and validates CLI helpers", () => {
+    expect(parseAppSecretName("app-tourist-app-env")).toBe("tourist-app");
+    expect(parseAppSecretName("komodo-env")).toBeUndefined();
+    expect(parseAppSecretName("github-deploy-key")).toBeUndefined();
+    expect(parseAppSecretName("app-../evil-env")).toBeUndefined();
+
+    const cleanKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestAppDeployKey ci@example";
+    expect(sanitizeAuthorizedKeysContent(`# comment\n\n${cleanKey}\n`)).toBe(`${cleanKey}\n`);
+    expect(() =>
+      sanitizeAuthorizedKeysContent(`command="/bin/sh" ${cleanKey}`),
+    ).toThrow(/Invalid OpenSSH public key line/);
+
+    expect(parseVaultAppArgs(["deploy-key", "--rotate", "--gh-repo", "octocat/app"])).toEqual({
+      kind: "deploy-key",
+      rotate: true,
+      ghRepo: "octocat/app",
+    });
+    expect(
+      parseVaultAppArgs(["app-secret", "tourist-app", "--set", "LOG_LEVEL=info"]),
+    ).toEqual({
+      kind: "app-secret",
+      appName: "tourist-app",
+      pairs: { LOG_LEVEL: "info" },
+    });
+    expect(buildAppSecretEnvContent({ B: "hello world", A: "123" })).toBe(
+      'A=123\nB="hello world"\n',
+    );
+  });
+
+  test("verifies NixOS Ferron, app-deploy isolation, and zero-downtime architecture guardrails", () => {
+    const ferronNix = fs.readFileSync(path.join(REPO_ROOT, "nixos/modules/ferron.nix"), "utf8");
+    expect(ferronNix).toContain("pkgsUnstable.ferron or pkgs.ferron");
+    expect(ferronNix).toContain('include "/data/apps/.ferron/sites/*.kdl"');
+    expect(ferronNix).toContain('ConditionPathExistsGlob = "/data/apps/.ferron/sites/*.kdl"');
+    expect(ferronNix).toContain("kill -HUP $MAINPID");
+    expect(ferronNix).toContain("CAP_NET_BIND_SERVICE");
+
+    const appsDeployNix = fs.readFileSync(
+      path.join(REPO_ROOT, "nixos/modules/apps-deploy.nix"),
+      "utf8",
+    );
+    expect(appsDeployNix).toContain("Match User appdeploy");
+    expect(appsDeployNix).toContain("ForceCommand /run/current-system/sw/bin/cloudtop-app-ssh-gate");
+    expect(appsDeployNix).toContain("AllowTcpForwarding no");
+    expect(appsDeployNix).toContain('command = "/run/current-system/sw/bin/cloudtop-app-deploy"');
+    expect(appsDeployNix).toContain("/nix/var/nix/gcroots/cloudtop-apps");
+
+    const hardwareNix = fs.readFileSync(
+      path.join(REPO_ROOT, "nixos/modules/hardware-oci.nix"),
+      "utf8",
+    );
+    expect(hardwareNix).toContain("d /run/cloudtop-secrets 0711 root root -");
+  });
+
+  test("resolves multi-environment preview/production manifests with isolated ports, secrets, and blocked paths", () => {
+    const multiEnvRaw = {
+      name: "tourist-app",
+      type: "service",
+      exec: "bin/tourist-app",
+      port: 4100,
+      domains: ["tourist.example.com"],
+      healthcheckPath: "/en",
+      vaultSecret: "app-tourist-app-env",
+      setCfConnectingIp: true,
+      blockExternalPaths: ["/__scheduled", "/cdn-cgi/handler/scheduled"],
+      env: { NODE_ENV: "production", LOG_LEVEL: "info" },
+      cron: [
+        {
+          name: "daily-jobs",
+          onCalendar: "*-*-* 02:00:00 UTC",
+          path: "/cdn-cgi/handler/scheduled?cron=0+2+*+*+*",
+        },
+      ],
+      environments: {
+        preview: {
+          name: "tourist-app-preview",
+          port: 4101,
+          domains: ["preview.tourist.example.com"],
+          vaultSecret: "app-tourist-app-preview-env",
+          memoryMax: "768M",
+          env: { LOG_LEVEL: "debug" },
+          cron: [],
+        },
+        production: {
+          name: "tourist-app",
+          port: 4100,
+          domains: ["tourist.example.com"],
+          vaultSecret: "app-tourist-app-env",
+          memoryMax: "1024M",
+        },
+      },
+    };
+
+    const preview = resolveAppManifestForEnvironment(multiEnvRaw, "preview");
+    const prod = resolveAppManifestForEnvironment(multiEnvRaw, "production");
+    if (preview.type !== "service" || prod.type !== "service") {
+      throw new Error("expected service manifests");
+    }
+
+    expect(preview.name).toBe("tourist-app-preview");
+    expect(preview.port).toBe(4101);
+    expect(preview.domains).toEqual(["preview.tourist.example.com"]);
+    expect(preview.vaultSecret).toBe("app-tourist-app-preview-env");
+    expect(preview.env).toEqual({ NODE_ENV: "production", LOG_LEVEL: "debug" });
+    expect(preview.cron).toEqual([]);
+    expect(preview.blockExternalPaths).toEqual(["/__scheduled", "/cdn-cgi/handler/scheduled"]);
+
+    expect(prod.name).toBe("tourist-app");
+    expect(prod.port).toBe(4100);
+    expect(prod.domains).toEqual(["tourist.example.com"]);
+    expect(prod.vaultSecret).toBe("app-tourist-app-env");
+    expect(prod.cron.length).toBe(1);
+
+    // Preview and production can coexist on the same Cloudtop without port/domain collision
+    expect(() => checkAppCollisions(preview, [prod])).not.toThrow();
+
+    // Preview Ferron KDL still blocks /__scheduled and /cdn-cgi/handler/scheduled even with cron: []
+    const previewKdl = renderFerronSiteKdl(preview, "/data/apps/tourist-app-preview/current");
+    expect(previewKdl).toContain('status 404 regex="^/__scheduled([/?]|$)"');
+    expect(previewKdl).toContain('status 404 regex="^/cdn-cgi/handler/scheduled([/?]|$)"');
+
+    // Unknown environment fails loudly
+    expect(() => resolveAppManifestForEnvironment(multiEnvRaw, "staging")).toThrow(
+      /not defined in manifest "environments"/,
+    );
+  });
+
+  test("supports IP+port HTTP apps (publicPort 80 or 8080-8099) with collision checks and Ferron :port KDL", () => {
+    const preview = validateAppManifest({
+      name: "tourist-app-preview",
+      exec: "bin/tourist-app",
+      port: 4101,
+      publicPort: 8081,
+      domains: [],
+      tls: false,
+      blockExternalPaths: ["/_internal"],
+      vaultSecret: "app-tourist-app-preview-env",
+    });
+    const prod = validateAppManifest({
+      name: "tourist-app",
+      exec: "bin/tourist-app",
+      port: 4100,
+      publicPort: 8080,
+      domains: [],
+      tls: false,
+      blockExternalPaths: ["/_internal"],
+      vaultSecret: "app-tourist-app-env",
+    });
+
+    expect(() => checkAppCollisions(preview, [prod])).not.toThrow();
+
+    const duplicatePublicPort = validateAppManifest({
+      name: "other-app",
+      exec: "bin/other",
+      port: 4102,
+      publicPort: 8081,
+      domains: [],
+      tls: false,
+    });
+    expect(() => checkAppCollisions(duplicatePublicPort, [preview])).toThrow(/Public port collision/);
+
+    // Must specify either domains or publicPort, never neither or both, and never tls=true on publicPort
+    expect(() =>
+      validateAppManifest({ name: "empty", exec: "bin/a", port: 4103, domains: [] }),
+    ).toThrow(/at least one public domain or a publicPort/);
+    expect(() =>
+      validateAppManifest({
+        name: "both",
+        exec: "bin/a",
+        port: 4103,
+        publicPort: 8082,
+        domains: ["a.example.com"],
+      }),
+    ).toThrow(/not both/);
+    expect(() =>
+      validateAppManifest({
+        name: "bad-tls",
+        exec: "bin/a",
+        port: 4103,
+        publicPort: 8082,
+        domains: [],
+        tls: true,
+      }),
+    ).toThrow(/automatic TLS requires a public domain/);
+    expect(() =>
+      validateAppManifest({
+        name: "out-of-range",
+        exec: "bin/a",
+        port: 4103,
+        publicPort: 9999,
+        domains: [],
+        tls: false,
+      }),
+    ).toThrow(/8080-8099/);
+
+    const kdl = renderFerronSiteKdl(preview, "/data/apps/tourist-app-preview/current");
+    expect(kdl).toContain('":8081" {');
+    expect(kdl).toContain("auto_tls #false");
+    expect(kdl).not.toContain("auto_tls #true");
+    expect(kdl).toContain('status 404 regex="^/_internal([/?]|$)"');
+    expect(kdl).toContain('proxy "http://127.0.0.1:4101"');
   });
 });

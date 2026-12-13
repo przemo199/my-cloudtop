@@ -1,0 +1,372 @@
+name: Reusable — Build ARM64 Nix Closure & Deploy Public App to Cloudtop
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "Target GitHub Environment & manifest environment override (e.g. preview, production)"
+        required: false
+        type: string
+        default: "production"
+      manifest_path:
+        description: "Path to cloudtop-app.json inside the caller repository"
+        required: false
+        type: string
+        default: "cloudtop-app.json"
+      flake_attr:
+        description: "ARM64 Nix flake package attribute to build and push"
+        required: false
+        type: string
+        default: ".#packages.aarch64-linux.default"
+      pre_build_command:
+        description: "Optional build/staging command executed before nix build (runs inside nix develop shell by default)"
+        required: false
+        type: string
+        default: ""
+      pre_build_in_dev_shell:
+        description: "Run pre_build_command inside `nix develop` so the app flake supplies exact Node/Bun/toolchain versions"
+        required: false
+        type: boolean
+        default: true
+      override_dist_path:
+        description: "Optional local staged build directory passed to `--override-input dist path:<dir>` (keeps flake.nix 100% pure)"
+        required: false
+        type: string
+        default: ""
+      existing_store_path:
+        description: "Optional Nix store path already pushed by a preview job to promote without rebuilding"
+        required: false
+        type: string
+        default: ""
+      promote_from_app:
+        description: "Optional deployed Cloudtop app name (e.g. tourist-app-preview) whose active Nix closure to promote without rebuilding"
+        required: false
+        type: string
+        default: ""
+      domains_override:
+        description: "Optional comma-separated domains overriding cloudtop-app.json (automatically switches Ferron to HTTPS)"
+        required: false
+        type: string
+        default: ""
+      public_port_override:
+        description: "Optional Ferron HTTP public port (80 or 8080-8099) when hosting on IP:port without a custom domain"
+        required: false
+        type: string
+        default: ""
+      acme_email_override:
+        description: "Optional Let's Encrypt ACME contact email overriding cloudtop-app.json acmeEmail"
+        required: false
+        type: string
+        default: ""
+      refresh_secrets:
+        description: "Trigger cloudtop-vault-sync before starting/restarting the app"
+        required: false
+        type: boolean
+        default: true
+    outputs:
+      store_path:
+        description: "Deployed /nix/store closure path (can be passed to production via existing_store_path)"
+        value: ${{ jobs.deploy.outputs.store_path }}
+      app_name:
+        description: "Resolved Cloudtop app name deployed for this environment"
+        value: ${{ jobs.deploy.outputs.app_name }}
+      primary_url:
+        description: "Primary public domain URL for the deployed environment (empty in IP:port mode)"
+        value: ${{ jobs.deploy.outputs.primary_url }}
+    secrets:
+      CLOUDTOP_HOST:
+        description: "Cloudtop Reserved Public IP or SSH hostname"
+        required: true
+      CLOUDTOP_SSH_HOST_KEY:
+        description: "Pinned OpenSSH host key line (from `ssh-keyscan -t ed25519 <host>`) for StrictHostKeyChecking=yes"
+        required: true
+      CLOUDTOP_APP_DEPLOY_KEY:
+        description: "Private Ed25519 SSH key matching OCI Vault secret `app-deploy-pubkey`"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy (${{ inputs.environment }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ steps.manifest.outputs.primary_url }}
+    concurrency:
+      group: deploy-cloudtop-${{ github.repository }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    outputs:
+      store_path: ${{ steps.resolve-store.outputs.store_path }}
+      app_name: ${{ steps.manifest.outputs.app_name }}
+      primary_url: ${{ steps.manifest.outputs.primary_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare ephemeral SSH credentials
+        env:
+          CLOUDTOP_HOST: ${{ secrets.CLOUDTOP_HOST }}
+          CLOUDTOP_SSH_HOST_KEY: ${{ secrets.CLOUDTOP_SSH_HOST_KEY }}
+          CLOUDTOP_APP_DEPLOY_KEY: ${{ secrets.CLOUDTOP_APP_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CLOUDTOP_HOST" ] || [ -z "$CLOUDTOP_SSH_HOST_KEY" ] || [ -z "$CLOUDTOP_APP_DEPLOY_KEY" ]; then
+            echo "ERROR: CLOUDTOP_HOST, CLOUDTOP_SSH_HOST_KEY, and CLOUDTOP_APP_DEPLOY_KEY secrets are required." >&2
+            exit 1
+          fi
+          KEY_FILE="$RUNNER_TEMP/cloudtop_appdeploy_key"
+          KNOWN_HOSTS="$RUNNER_TEMP/cloudtop_known_hosts"
+          install -m 600 /dev/null "$KEY_FILE"
+          printf '%s\n' "$CLOUDTOP_APP_DEPLOY_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "$CLOUDTOP_SSH_HOST_KEY" > "$KNOWN_HOSTS"
+          chmod 644 "$KNOWN_HOSTS"
+
+      - name: Check whether promoted Nix closure already exists on Cloudtop
+        id: check-existing
+        env:
+          CLOUDTOP_HOST: ${{ secrets.CLOUDTOP_HOST }}
+          EXISTING_STORE_PATH: ${{ inputs.existing_store_path }}
+          PROMOTE_FROM_APP: ${{ inputs.promote_from_app }}
+        run: |
+          set -euo pipefail
+          KEY_FILE="$RUNNER_TEMP/cloudtop_appdeploy_key"
+          KNOWN_HOSTS="$RUNNER_TEMP/cloudtop_known_hosts"
+          REUSE="false"
+          CANDIDATE_PATH="$EXISTING_STORE_PATH"
+
+          if [ -z "$CANDIDATE_PATH" ] && [ -n "$PROMOTE_FROM_APP" ]; then
+            if ! printf '%s' "$PROMOTE_FROM_APP" | grep -Eq '^[a-z][a-z0-9-]{1,31}$'; then
+              echo "ERROR: Invalid promote_from_app name '$PROMOTE_FROM_APP'." >&2
+              exit 1
+            fi
+            if RESOLVED=$(ssh -i "$KEY_FILE" \
+              -o IdentitiesOnly=yes \
+              -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$KNOWN_HOSTS" \
+              -o BatchMode=yes \
+              -o ConnectTimeout=20 \
+              "appdeploy@${CLOUDTOP_HOST}" \
+              "cloudtop-app-deploy current-path ${PROMOTE_FROM_APP}" 2>/dev/null); then
+              CANDIDATE_PATH=$(printf '%s' "$RESOLVED" | tail -n 1 | tr -d '\r\n')
+              echo "Resolved active closure from ${PROMOTE_FROM_APP}: $CANDIDATE_PATH"
+            else
+              echo "No active closure found for ${PROMOTE_FROM_APP}; falling back to fresh build."
+            fi
+          fi
+
+          if [ -n "$CANDIDATE_PATH" ]; then
+            if ! printf '%s' "$CANDIDATE_PATH" | grep -Eq '^/nix/store/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._?-]+$'; then
+              echo "ERROR: Invalid candidate store path '$CANDIDATE_PATH'." >&2
+              exit 1
+            fi
+            if ssh -i "$KEY_FILE" \
+              -o IdentitiesOnly=yes \
+              -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$KNOWN_HOSTS" \
+              -o BatchMode=yes \
+              -o ConnectTimeout=20 \
+              "appdeploy@${CLOUDTOP_HOST}" \
+              "cloudtop-app-deploy has-path ${CANDIDATE_PATH}"; then
+              echo "Promoted closure already present on Cloudtop: $CANDIDATE_PATH"
+              REUSE="true"
+            else
+              echo "Promoted closure not found on Cloudtop (e.g. garbage-collected); rebuilding this commit."
+            fi
+          fi
+
+          echo "reuse_closure=$REUSE" >> "$GITHUB_OUTPUT"
+          echo "promoted_store_path=$CANDIDATE_PATH" >> "$GITHUB_OUTPUT"
+
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        if: steps.check-existing.outputs.reuse_closure != 'true'
+
+      - name: Run optional pre-build / staging command
+        if: steps.check-existing.outputs.reuse_closure != 'true' && inputs.pre_build_command != ''
+        env:
+          PRE_BUILD_COMMAND: ${{ inputs.pre_build_command }}
+          USE_DEV_SHELL: ${{ inputs.pre_build_in_dev_shell }}
+        run: |
+          set -euo pipefail
+          if [ "$USE_DEV_SHELL" = "true" ]; then
+            nix develop --command bash -euo pipefail -c "$PRE_BUILD_COMMAND"
+          else
+            bash -euo pipefail -c "$PRE_BUILD_COMMAND"
+          fi
+
+      - name: Build aarch64-linux Nix package closure
+        id: build
+        if: steps.check-existing.outputs.reuse_closure != 'true'
+        env:
+          FLAKE_ATTR: ${{ inputs.flake_attr }}
+          OVERRIDE_DIST_PATH: ${{ inputs.override_dist_path }}
+        run: |
+          set -euo pipefail
+          args=(--print-out-paths --no-link)
+          if [ -n "$OVERRIDE_DIST_PATH" ]; then
+            if [ ! -d "$OVERRIDE_DIST_PATH" ]; then
+              echo "ERROR: override_dist_path '$OVERRIDE_DIST_PATH' does not exist." >&2
+              exit 1
+            fi
+            ABS_DIST_PATH=$(realpath "$OVERRIDE_DIST_PATH")
+            args+=(--override-input dist "path:${ABS_DIST_PATH}")
+          fi
+          STORE_PATH=$(nix build "$FLAKE_ATTR" "${args[@]}" | tail -n 1)
+          if [ -z "$STORE_PATH" ]; then
+            echo "ERROR: nix build did not emit a store path." >&2
+            exit 1
+          fi
+          echo "Built closure: $STORE_PATH"
+          echo "store_path=$STORE_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve final Nix store path
+        id: resolve-store
+        env:
+          REUSE_CLOSURE: ${{ steps.check-existing.outputs.reuse_closure }}
+          PROMOTED_STORE_PATH: ${{ steps.check-existing.outputs.promoted_store_path }}
+          BUILT_STORE_PATH: ${{ steps.build.outputs.store_path }}
+        run: |
+          set -euo pipefail
+          if [ "$REUSE_CLOSURE" = "true" ]; then
+            STORE_PATH="$PROMOTED_STORE_PATH"
+          else
+            STORE_PATH="$BUILT_STORE_PATH"
+          fi
+          if [ -z "$STORE_PATH" ]; then
+            echo "ERROR: Could not determine Nix store path to deploy." >&2
+            exit 1
+          fi
+          echo "store_path=$STORE_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare & validate deployment manifest
+        id: manifest
+        env:
+          MANIFEST_PATH: ${{ inputs.manifest_path }}
+          TARGET_ENV: ${{ inputs.environment }}
+          DOMAINS_OVERRIDE: ${{ inputs.domains_override }}
+          PUBLIC_PORT_OVERRIDE: ${{ inputs.public_port_override }}
+          ACME_EMAIL_OVERRIDE: ${{ inputs.acme_email_override }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "$MANIFEST_PATH" ]; then
+            echo "ERROR: Manifest not found at '$MANIFEST_PATH'." >&2
+            exit 1
+          fi
+          OUT_MANIFEST="$RUNNER_TEMP/cloudtop-app-manifest.json"
+
+          # Resolve optional `.environments[$TARGET_ENV]` overrides cleanly (merging nested `.env`)
+          jq --arg envName "$TARGET_ENV" '
+            if (.environments | type) == "object" then
+              if (.environments | has($envName)) then
+                (. as $root
+                  | ($root | del(.environments)) as $base
+                  | $root.environments[$envName] as $ov
+                  | ($base + $ov)
+                  | if (($base.env | type) == "object" and ($ov.env | type) == "object")
+                    then .env = ($base.env + $ov.env)
+                    else .
+                    end)
+              else
+                error("Environment \"" + $envName + "\" is not defined in manifest environments")
+              end
+            else
+              del(.environments)
+            end
+          ' "$MANIFEST_PATH" > "$OUT_MANIFEST"
+
+          if [ -n "$DOMAINS_OVERRIDE" ]; then
+            jq --arg raw "$DOMAINS_OVERRIDE" '
+              .domains = ($raw | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)))
+              | del(.publicPort)
+              | .tls = true
+            ' "$OUT_MANIFEST" > "${OUT_MANIFEST}.next"
+            mv "${OUT_MANIFEST}.next" "$OUT_MANIFEST"
+          elif [ -n "$PUBLIC_PORT_OVERRIDE" ]; then
+            if ! printf '%s' "$PUBLIC_PORT_OVERRIDE" | grep -Eq '^[0-9]+$'; then
+              echo "ERROR: public_port_override must be an integer (80 or 8080-8099)." >&2
+              exit 1
+            fi
+            jq --argjson port "$PUBLIC_PORT_OVERRIDE" '
+              .publicPort = $port
+              | .domains = []
+              | .tls = false
+            ' "$OUT_MANIFEST" > "${OUT_MANIFEST}.next"
+            mv "${OUT_MANIFEST}.next" "$OUT_MANIFEST"
+          fi
+
+          if [ -n "$ACME_EMAIL_OVERRIDE" ]; then
+            jq --arg email "$ACME_EMAIL_OVERRIDE" '.acmeEmail = $email' "$OUT_MANIFEST" > "${OUT_MANIFEST}.next"
+            mv "${OUT_MANIFEST}.next" "$OUT_MANIFEST"
+          fi
+
+          APP_NAME=$(jq -er '.name' "$OUT_MANIFEST")
+          if ! printf '%s' "$APP_NAME" | grep -Eq '^[a-z][a-z0-9-]{1,31}$'; then
+            echo "ERROR: Invalid app name '$APP_NAME' in manifest." >&2
+            exit 1
+          fi
+
+          PRIMARY_DOMAIN=$(jq -r '.domains[0] // ""' "$OUT_MANIFEST")
+          PUBLIC_PORT=$(jq -r '.publicPort // ""' "$OUT_MANIFEST")
+          if [ -z "$PRIMARY_DOMAIN" ] && [ -z "$PUBLIC_PORT" ]; then
+            echo "ERROR: Manifest must specify either domains or publicPort." >&2
+            exit 1
+          fi
+
+          PRIMARY_URL=""
+          if [ -n "$PRIMARY_DOMAIN" ]; then
+            TLS_ENABLED=$(jq -r 'if has("tls") then (.tls | tostring) else "true" end' "$OUT_MANIFEST")
+            SCHEME="https"
+            if [ "$TLS_ENABLED" = "false" ]; then
+              SCHEME="http"
+            fi
+            PRIMARY_URL="${SCHEME}://${PRIMARY_DOMAIN}"
+          fi
+
+          echo "app_name=$APP_NAME" >> "$GITHUB_OUTPUT"
+          echo "primary_url=$PRIMARY_URL" >> "$GITHUB_OUTPUT"
+          echo "manifest_file=$OUT_MANIFEST" >> "$GITHUB_OUTPUT"
+
+      - name: Push Nix closure & activate app on Cloudtop
+        env:
+          CLOUDTOP_HOST: ${{ secrets.CLOUDTOP_HOST }}
+          REUSE_CLOSURE: ${{ steps.check-existing.outputs.reuse_closure }}
+          STORE_PATH: ${{ steps.resolve-store.outputs.store_path }}
+          APP_NAME: ${{ steps.manifest.outputs.app_name }}
+          MANIFEST_FILE: ${{ steps.manifest.outputs.manifest_file }}
+          REFRESH_SECRETS: ${{ inputs.refresh_secrets }}
+        run: |
+          set -euo pipefail
+          KEY_FILE="$RUNNER_TEMP/cloudtop_appdeploy_key"
+          KNOWN_HOSTS="$RUNNER_TEMP/cloudtop_known_hosts"
+
+          if [ "$REUSE_CLOSURE" != "true" ]; then
+            SSH_OPTS="-i $KEY_FILE -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS -o BatchMode=yes -o ConnectTimeout=20"
+            echo "Copying Nix closure $STORE_PATH to Cloudtop..."
+            NIX_SSHOPTS="$SSH_OPTS" nix copy --no-check-sigs --to "ssh://appdeploy@${CLOUDTOP_HOST}" "$STORE_PATH"
+          else
+            echo "Skipping nix copy (reusing promoted closure $STORE_PATH already on Cloudtop)."
+          fi
+
+          DEPLOY_CMD="cloudtop-app-deploy deploy ${APP_NAME} ${STORE_PATH} --manifest-stdin"
+          if [ "$REFRESH_SECRETS" = "true" ]; then
+            DEPLOY_CMD="${DEPLOY_CMD} --refresh-secrets"
+          fi
+
+          echo "Activating ${APP_NAME} on Cloudtop..."
+          ssh -i "$KEY_FILE" \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$KNOWN_HOSTS" \
+            -o BatchMode=yes \
+            -o ConnectTimeout=20 \
+            "appdeploy@${CLOUDTOP_HOST}" \
+            "$DEPLOY_CMD" < "$MANIFEST_FILE"
+
+      - name: Wipe temporary SSH credentials & manifest
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/cloudtop_appdeploy_key" "$RUNNER_TEMP/cloudtop_known_hosts" "$RUNNER_TEMP/cloudtop-app-manifest.json"

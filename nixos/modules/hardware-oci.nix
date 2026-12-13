@@ -121,7 +121,7 @@
   systemd.tmpfiles.rules = [
     "d /data 0755 root root -"
     "d /data/projects 0755 cloudtop users -"
-    "d /data/apps 0755 cloudtop users -"
+    "d /data/apps 0755 root root -"
     "d /data/t3 0700 cloudtop users -"
     "d /data/t3/bin 0755 cloudtop users -"
     "d /data/t3/state 0700 cloudtop users -"
@@ -137,7 +137,7 @@
     "d /data/cache/uv 0755 cloudtop users -"
     "d /data/docker 0711 root root -"
     "d /data/komodo 0750 root root -"
-    "d /run/cloudtop-secrets 0700 root root -"
+    "d /run/cloudtop-secrets 0711 root root -"
     "d /var/lib/cloudtop 0755 root root -"
   ];
 

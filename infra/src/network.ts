@@ -194,7 +194,7 @@ export function createNetwork(config: InfraConfig, provider: oci.Provider): Netw
     );
   }
 
-  // Optional HTTP/HTTPS ingress (disabled by default until hosting public web apps via Caddy)
+  // Optional HTTP/HTTPS ingress (disabled by default until hosting public web apps via Ferron)
   if (config.exposeWeb) {
     new oci.core.NetworkSecurityGroupSecurityRule(
       "cloudtop-nsg-ingress-http",
@@ -207,7 +207,7 @@ export function createNetwork(config: InfraConfig, provider: oci.Provider): Netw
         tcpOptions: {
           destinationPortRange: { min: 80, max: 80 },
         },
-        description: "Public HTTP (ACME/redirect)",
+        description: "Public HTTP (ACME/redirect or port-80 preview)",
       },
       opts,
     );
@@ -224,6 +224,25 @@ export function createNetwork(config: InfraConfig, provider: oci.Provider): Netw
           destinationPortRange: { min: 443, max: 443 },
         },
         description: "Public HTTPS",
+      },
+      opts,
+    );
+  }
+
+  // Optional direct IP+port HTTP ingress (TCP 8080-8099) for apps hosted via Ferron before attaching a custom domain
+  if (config.exposeAppPorts) {
+    new oci.core.NetworkSecurityGroupSecurityRule(
+      "cloudtop-nsg-ingress-app-ports",
+      {
+        networkSecurityGroupId: nsg.id,
+        direction: "INGRESS",
+        protocol: "6", // TCP
+        source: "0.0.0.0/0",
+        sourceType: "CIDR_BLOCK",
+        tcpOptions: {
+          destinationPortRange: { min: 8080, max: 8099 },
+        },
+        description: "Public Ferron HTTP app ports (IP+port hosting without a custom domain)",
       },
       opts,
     );

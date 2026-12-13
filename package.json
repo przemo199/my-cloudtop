@@ -24,6 +24,8 @@
     "infra:refresh": "bun run scripts/src/pulumi-runner.ts refresh",
     "infra:outputs": "bun run scripts/src/pulumi-runner.ts outputs",
     "vault:bootstrap": "bun run scripts/src/vault-bootstrap.ts",
+    "vault:app-deploy-key": "bun run scripts/src/vault-app.ts deploy-key",
+    "vault:app-secret": "bun run scripts/src/vault-app.ts app-secret",
     "vault:sync": "bun run scripts/src/oci-vault-sync.ts",
     "ssh:config": "bun run scripts/src/ssh-config.ts",
     "vm:install-nixos": "bun run scripts/src/vm-install-nixos.ts",

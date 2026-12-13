@@ -65,6 +65,8 @@
           ./modules/dev-toolchains.nix
           ./modules/vault-and-sync.nix
           ./modules/docker-komodo.nix
+          ./modules/ferron.nix
+          ./modules/apps-deploy.nix
           ./modules/t3-code.nix
           ./modules/desktop-and-browser.nix
           ./modules/backups.nix

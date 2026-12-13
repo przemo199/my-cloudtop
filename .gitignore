@@ -28,6 +28,8 @@
 !nixos/**
 !scripts/
 !scripts/**
+!templates/
+!templates/**
 
 # =============================================================================
 # Explicit hard denylist (never commit secrets, keys, state, or build outputs)

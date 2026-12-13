@@ -16,7 +16,8 @@ Declarative **Oracle Cloud Infrastructure (OCI)** Always Free **NixOS ARM64 (`aa
 | **VM Secrets** | **OCI Standard Default Vault (`SOFTWARE` key)** | **$0/mo Always Free**; fetched into RAM-only `/run/cloudtop-secrets/` via **Instance Principal** (zero static OCI keys or `age` keys on VM disk) |
 | **Agent OCI Control** | Standalone [**`oci-mcp-server`**](https://www.npmjs.com/package/oci-mcp-server) npm package | Runtime-agnostic (Node.js >= 20, Bun, Deno), 31 tools across 8 toolsets; read-only by default; auto-authenticates via `config/oci.enc.env`/`~/.oci/config` locally and **Instance Principal** on the VM |
 | **Phone & Remote Access** | **T3 Code (`t3 up`)** + hardened key-only SSH + Mosh | Only TCP `22`, UDP `60000–60010` (Mosh), and ICMP PMTUD open in OCI NSG; T3 (`3773`), Komodo (`9120`), and XRDP (`3389`) stay bound to `127.0.0.1` |
-| **Small Apps** | **Docker + Compose + Komodo** | Komodo manages GitHub-hosted Docker apps, host CPU/RAM/disk metrics (`/data`), alerts, and persistent web terminals |
+| **Public Nix Apps & Proxy** | **Ferron 2.8 (Rust)** + decoupled `cloudtop-app-deploy` | Public apps push ARM64 Nix closures from their own CI over restricted SSH (`appdeploy`), run as runtime systemd units in `/run/systemd/system/` (zero downtime on `nixos-rebuild switch`), store persistent state on `/data/apps/<name>/state`, and get automatic Let's Encrypt HTTPS via Ferron (`SIGHUP` live reload) |
+| **Container Apps** | **Docker + Compose + Komodo** | Komodo manages GitHub-hosted Docker apps, host CPU/RAM/disk metrics (`/data`), alerts, and persistent web terminals |
 | **Repo → Cloud Sync** | **Hybrid** | GitHub Actions runs Pulumi (`preview` on PR, `apply` on merge to `main`); the NixOS VM pulls its own `nixos/` flake updates from `main` (no SSH keys in GitHub) |
 | **Backups** | Daily encrypted **`restic`** → OCI Object Storage | Backs up `/data/projects`, `/data/apps`, `/data/t3/state`, `/data/antigravity/gemini`, and `/data/komodo` |
 
@@ -163,7 +164,7 @@ bun run ssh:config
 | **Update OCI / Pulumi secrets** | Run `bun run secrets:edit`, save, commit `config/oci.enc.env`, and push to `main`. |
 | **Rotate OCI Vault secrets** (`github-deploy-key`, `komodo-env`, `restic-env`) | Run `bun run vault:bootstrap -- --rotate`, then `ssh cloudtop "sudo systemctl start cloudtop-vault-sync"`. |
 | **Run an encrypted backup on demand** | `ssh cloudtop "sudo systemctl start cloudtop-restic-backup"` |
-| **Expose public web apps later (HTTP/HTTPS)** | Set `CLOUDTOP_EXPOSE_WEB=true` (opens TCP 80/443 in OCI NSG) and add Caddy + ports 80/443 in `nixos/`. |
+| **Expose public web apps (Ferron HTTP/HTTPS)** | Set `CLOUDTOP_EXPOSE_WEB=true` (opens TCP 80/443 in OCI NSG for HTTPS domains) and/or `CLOUDTOP_EXPOSE_APP_PORTS=true` (opens TCP 8080–8099 in OCI NSG for direct `http://<IP>:<port>` hosting without a custom domain). Run `bun run vault:app-deploy-key -- --gh-repo <owner>/<app>`, upload per-env secrets (`app-<name>-preview-env`, `app-<name>-env`) via `bun run vault:app-secret`, and point your app workflow at `.github/workflows/reusable-deploy-app.yml` (starter in `templates/nix-app/` works on both **private** and public repos: auto-deploys `preview` on push and promotes the exact live preview Nix closure to `production` via manual `workflow_dispatch`). |
 
 ---
 

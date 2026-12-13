@@ -1,0 +1,51 @@
+name: Deploy to Cloudtop (Auto Preview / Manual Production)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Deployment target (preview auto-deploys on push; production runs only when triggered manually)"
+        required: true
+        type: choice
+        default: production
+        options:
+          - production
+          - preview
+      promote_from_preview:
+        description: "When deploying production, promote the exact Nix closure currently live in preview (fast, no rebuild)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    if: github.event_name == 'push' || inputs.target == 'preview'
+    uses: przemo199/my-cloudtop/.github/workflows/reusable-deploy-app.yml@main
+    with:
+      environment: preview
+      manifest_path: cloudtop-app.json
+      domains_override: ${{ vars.CLOUDTOP_PREVIEW_DOMAINS }}
+      acme_email_override: ${{ vars.CLOUDTOP_ACME_EMAIL }}
+    secrets:
+      CLOUDTOP_HOST: ${{ secrets.CLOUDTOP_HOST }}
+      CLOUDTOP_SSH_HOST_KEY: ${{ secrets.CLOUDTOP_SSH_HOST_KEY }}
+      CLOUDTOP_APP_DEPLOY_KEY: ${{ secrets.CLOUDTOP_APP_DEPLOY_KEY }}
+
+  production:
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'production'
+    uses: przemo199/my-cloudtop/.github/workflows/reusable-deploy-app.yml@main
+    with:
+      environment: production
+      manifest_path: cloudtop-app.json
+      promote_from_app: ${{ inputs.promote_from_preview && 'my-app-preview' || '' }}
+      domains_override: ${{ vars.CLOUDTOP_PRODUCTION_DOMAINS }}
+      acme_email_override: ${{ vars.CLOUDTOP_ACME_EMAIL }}
+    secrets:
+      CLOUDTOP_HOST: ${{ secrets.CLOUDTOP_HOST }}
+      CLOUDTOP_SSH_HOST_KEY: ${{ secrets.CLOUDTOP_SSH_HOST_KEY }}
+      CLOUDTOP_APP_DEPLOY_KEY: ${{ secrets.CLOUDTOP_APP_DEPLOY_KEY }}

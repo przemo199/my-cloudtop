@@ -135,6 +135,7 @@ export const InfraEnvSchema = z
       .refine(isValidIpv4Cidr, "CLOUDTOP_SSH_ALLOWED_CIDR must be a valid IPv4 CIDR (e.g. 203.0.113.10/32 or 0.0.0.0/0)"),
     CLOUDTOP_ENABLE_MOSH: boolFromEnv(true),
     CLOUDTOP_EXPOSE_WEB: boolFromEnv(false),
+    CLOUDTOP_EXPOSE_APP_PORTS: boolFromEnv(false),
 
     // Always Free Ampere A1 sizing (defaults: 2 OCPU / 12 GB RAM; guardrails: <= 4 OCPU, <= 24 GB RAM, <= 200 GB total storage)
     CLOUDTOP_AD_INDEX: intFromEnv(0, 0, 2),
@@ -215,6 +216,7 @@ export type InfraConfig = {
   sshAllowedCidr: string;
   enableMosh: boolean;
   exposeWeb: boolean;
+  exposeAppPorts: boolean;
   adIndex: number;
   ocpus: number;
   memoryGb: number;
@@ -251,6 +253,7 @@ export function loadInfraConfig(env: Record<string, string | undefined> = proces
     sshAllowedCidr: parsed.CLOUDTOP_SSH_ALLOWED_CIDR.trim(),
     enableMosh: parsed.CLOUDTOP_ENABLE_MOSH,
     exposeWeb: parsed.CLOUDTOP_EXPOSE_WEB,
+    exposeAppPorts: parsed.CLOUDTOP_EXPOSE_APP_PORTS,
     adIndex: parsed.CLOUDTOP_AD_INDEX,
     ocpus: parsed.CLOUDTOP_OCPUS,
     memoryGb: parsed.CLOUDTOP_MEMORY_GB,

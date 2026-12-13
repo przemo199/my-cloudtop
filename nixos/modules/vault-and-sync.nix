@@ -31,7 +31,7 @@ in
     script = ''
       set -euo pipefail
       mkdir -p ${secretsDir}
-      chmod 700 ${secretsDir}
+      chmod 711 ${secretsDir}
 
       if [ -f "${repoDir}/scripts/src/oci-vault-sync.ts" ]; then
         cd "${repoDir}"

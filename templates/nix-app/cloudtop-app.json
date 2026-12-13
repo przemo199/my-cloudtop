@@ -1,0 +1,37 @@
+{
+  "name": "my-app",
+  "type": "service",
+  "exec": "bin/my-app",
+  "args": [],
+  "port": 4100,
+  "publicPort": 8080,
+  "domains": [],
+  "tls": false,
+  "healthcheckPath": "/health",
+  "healthcheckTimeoutSeconds": 30,
+  "vaultSecret": "app-my-app-env",
+  "memoryMax": "512M",
+  "env": {
+    "NODE_ENV": "production"
+  },
+  "environments": {
+    "preview": {
+      "name": "my-app-preview",
+      "port": 4101,
+      "publicPort": 8081,
+      "domains": [],
+      "tls": false,
+      "vaultSecret": "app-my-app-preview-env",
+      "memoryMax": "384M"
+    },
+    "production": {
+      "name": "my-app",
+      "port": 4100,
+      "publicPort": 8080,
+      "domains": [],
+      "tls": false,
+      "vaultSecret": "app-my-app-env",
+      "memoryMax": "512M"
+    }
+  }
+}
